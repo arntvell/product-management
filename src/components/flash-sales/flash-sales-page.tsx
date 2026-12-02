@@ -429,7 +429,7 @@ function SaleEditor({ sale, onSaved, onDeleted }: { sale: Sale | null; onSaved: 
               High stock…
             </Button>
           </div>
-          <Field label="SKUs" hint="Colourway SKUs (all sizes) or size SKUs — one per line, or pasted from a sheet">
+          <Field label="SKUs" hint="Colourway SKUs, one per line or pasted from a sheet. Online a whole product goes on sale; a size SKU brings its product. In the stores every size of it is listed.">
             <Textarea rows={5} className="font-mono" value={form.skus} onChange={(e) => set("skus", e.target.value)} />
           </Field>
           <div className="grid gap-4 md:grid-cols-2">

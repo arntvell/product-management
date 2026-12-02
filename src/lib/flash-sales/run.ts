@@ -21,12 +21,13 @@ import { shopifyGraphQL } from "@/lib/shopify/client";
 import {
   createPricelist,
   createVoucher,
+  getVoucher,
   resolveTarget,
   setPricelistItems,
   updatePricelist,
   updateVoucher,
 } from "@/lib/sitoo/client";
-import { fetchProducts, normalizeSelection, planFlashSale, salePriceOf } from "./select";
+import { fetchProducts, normalizeSelection, planFlashSale, salePriceOf, selectionIsEmpty, sitooStandardPrices } from "./select";
 
 const CLAIM_MS = 290_000;
 const money = (n: number | Prisma.Decimal | null | undefined) => (n == null ? null : Number(n).toFixed(2));
@@ -35,9 +36,9 @@ export class FlashSaleError extends Error {}
 
 /** The tag Sitoo matches the voucher to the list on: ^[A-Z0-9_-]{1,16}$. */
 export function sitooTagFor(sale: Pick<FlashSale, "id" | "startsAt">): string {
-  const d = sale.startsAt;
-  const ymd = `${String(d.getUTCFullYear()).slice(2)}${String(d.getUTCMonth() + 1).padStart(2, "0")}${String(d.getUTCDate()).padStart(2, "0")}`;
-  return `FL-${ymd}-${sale.id.slice(-4).toUpperCase()}`;
+  // The Oslo date: a sale starting at midnight is that day's, not UTC's day before.
+  const [y, m, d] = sale.startsAt.toLocaleDateString("en-CA", { timeZone: "Europe/Oslo" }).split("-");
+  return `FL-${y.slice(2)}${m}${d}-${sale.id.slice(-4).toUpperCase()}`;
 }
 
 function sitooAllowed(): string | null {
@@ -118,6 +119,12 @@ async function startSitoo(sale: FlashSale): Promise<Prisma.FlashSaleUpdateInput>
   });
   if (!rows.length) return { sitooResult: "No store SKUs to discount." };
 
+  // Sitoo's own spelling of each SKU, which may differ in case from Shopify's.
+  const standard = await sitooStandardPrices();
+  const items = rows.map((r) => ({
+    sku: standard.get(r.sku.toUpperCase())?.sku ?? r.sku,
+    moneyprice: Number(r.sitooSalePrice).toFixed(2),
+  }));
   const tag = sale.sitooTag ?? sitooTagFor(sale);
   let listId = sale.sitooPricelistId;
   if (!listId) {
@@ -131,10 +138,7 @@ async function startSitoo(sale: FlashSale): Promise<Prisma.FlashSaleUpdateInput>
     // Recorded at once, so a failure below does not create a second list on retry.
     await prisma.flashSale.update({ where: { id: sale.id }, data: { sitooPricelistId: listId, sitooTag: tag } });
   }
-  const failed = await setPricelistItems(
-    listId,
-    rows.map((r) => ({ sku: r.sku, moneyprice: Number(r.sitooSalePrice).toFixed(2) }))
-  );
+  const failed = await setPricelistItems(listId, items);
   const voucherId = await createVoucher({
     vouchername: `Flash ${sale.name}`.slice(0, 100),
     vouchertype: 400, // PricelistActivate
@@ -147,12 +151,15 @@ async function startSitoo(sale: FlashSale): Promise<Prisma.FlashSaleUpdateInput>
     dateend: Math.floor(sale.endsAt.getTime() / 1000),
     priority: 3,
   });
+  // What Sitoo made of it: 10 = active, 20 = planned, 30 = inactive.
+  const v = await getVoucher(voucherId).catch(() => null);
+  const state = v?.voucherstate === 10 ? "active" : v?.voucherstate === 20 ? "PLANNED (not active yet)" : v?.voucherstate === 30 ? "INACTIVE" : "state unknown";
   return {
     sitooPricelistId: listId,
     sitooVoucherId: voucherId,
     sitooTag: tag,
     sitooResult:
-      `Price list ${listId} (${rows.length - failed.length} SKU(s)) and voucher ${voucherId} live in the stores.` +
+      `Price list ${listId} (${rows.length - failed.length} SKU(s)) and voucher ${voucherId} (${state}) in the stores.` +
       (failed.length ? ` ${failed.length} SKU(s) refused: ${failed.slice(0, 5).map((f) => `${f.sku} ${f.error}`).join("; ")}` : ""),
   };
 }
@@ -259,6 +266,10 @@ export async function startSale(id: string, deadline: number, opts: { force?: bo
       return "window passed";
     }
     let summary = sale.lastResult ?? "";
+    if (sale.state !== "STARTING" && selectionIsEmpty(normalizeSelection(sale.selection))) {
+      await release(id);
+      return "not started: no products chosen";
+    }
     if (sale.state !== "STARTING") {
       summary = await snapshot(sale);
       sale = await prisma.flashSale.update({
@@ -367,7 +378,9 @@ async function restoreOnline(sale: FlashSale, deadline: number): Promise<{ done:
         await prisma.flashSaleProduct.update({
           where: { id: row.id },
           data: errs.length
-            ? { note: `restore failed: ${errs.join("; ")}` } // stays APPLIED: the next run retries
+            ? // Terminal, so it cannot hold up the run (and the next sale's
+              // start) by being retried until the deadline. Shown on the page.
+              { state: "RESTORE_FAILED", note: `restore failed: ${errs.join("; ")}` }
             : {
                 state: kept.length ? "KEPT" : "RESTORED",
                 note: kept.length ? `repriced during the sale, left as is: ${kept.join(", ")}` : row.note,
@@ -446,6 +459,18 @@ export async function runDue(budgetMs = 250_000): Promise<{ id: string; name: st
       out.push({ id: s.id, name: s.name, action: "start", result: `failed: ${err instanceof Error ? err.message : String(err)}` });
     }
   }
+  // Live sales whose stores part has not happened yet.
+  const sitooPending = await prisma.flashSale.findMany({
+    where: { state: "LIVE", sitooVoucherId: null, channels: { has: "SITOO" }, endsAt: { gt: new Date() } },
+  });
+  for (const s of sitooPending) {
+    if (Date.now() > deadline) break;
+    try {
+      out.push({ id: s.id, name: s.name, action: "stores", result: await retrySitoo(s.id) });
+    } catch (err) {
+      out.push({ id: s.id, name: s.name, action: "stores", result: `failed: ${err instanceof Error ? err.message : String(err)}` });
+    }
+  }
   return out;
 }
 
@@ -454,11 +479,34 @@ export async function skusInLiveFlashSale(skus: string[]): Promise<Set<string>> 
   if (!skus.length) return new Set();
   const rows = await prisma.flashSaleVariant.findMany({
     where: {
-      sku: { in: skus.map((s) => s.toUpperCase()) },
+      sku: { in: skus, mode: "insensitive" },
       salePrice: { not: null },
       product: { state: "APPLIED", sale: { state: { in: ["STARTING", "LIVE", "ENDING"] } } },
     },
     select: { sku: true },
   });
-  return new Set(rows.map((r) => r.sku));
+  return new Set(rows.map((r) => r.sku.toUpperCase()));
+}
+
+/** Stores not reached at the start (Sitoo down, switch not yet set): try again. */
+export async function retrySitoo(id: string): Promise<string> {
+  if (!(await claim(id))) return "busy";
+  const sale = await prisma.flashSale.findUniqueOrThrow({ where: { id } });
+  try {
+    if (sale.state !== "LIVE" || sale.sitooVoucherId || !sale.channels.includes("SITOO") || sale.endsAt <= new Date()) {
+      await release(id);
+      return "nothing to retry";
+    }
+    let data: Prisma.FlashSaleUpdateInput;
+    try {
+      data = await startSitoo(sale);
+    } catch (err) {
+      data = { sitooResult: `Stores FAILED (retrying): ${err instanceof Error ? err.message : String(err)}` };
+    }
+    await release(id, data);
+    return String(data.sitooResult ?? "");
+  } catch (err) {
+    await release(id);
+    throw err;
+  }
 }

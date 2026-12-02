@@ -29,7 +29,9 @@ export function normalizeSelection(raw: unknown): FlashSelection {
   const list = (v: unknown) =>
     [...new Set((Array.isArray(v) ? v : []).map((x) => String(x).trim()).filter(Boolean))];
   return {
-    skus: list(r.skus).map((s) => s.toUpperCase()),
+    // As typed: SKUs are mixed-case (LIV-BRNS-JPN-15ozrw), and every lookup
+    // below matches case-insensitively and keeps each system's own spelling.
+    skus: list(r.skus),
     collectionIds: list(r.collectionIds),
     vendors: list(r.vendors),
     productTypes: list(r.productTypes),
@@ -74,10 +76,12 @@ const flatten = (p: RawProduct): LiveProduct => ({ ...p, variants: p.variants.no
 
 export async function fetchProducts(ids: string[]): Promise<LiveProduct[]> {
   const out: LiveProduct[] = [];
-  for (let i = 0; i < ids.length; i += 50) {
+  // Five at a time: variants(first: 100) costs ~100 points a product and
+  // Shopify refuses a single query over 1,000.
+  for (let i = 0; i < ids.length; i += 5) {
     const d = await shopifyGraphQL<{ nodes: (RawProduct | null)[] }>(
       `query($ids: [ID!]!) { nodes(ids: $ids) { ... on Product { ${PRODUCT_FIELDS} } } }`,
-      { ids: ids.slice(i, i + 50) }
+      { ids: ids.slice(i, i + 5) }
     );
     for (const n of d.nodes) if (n && n.id) out.push(flatten(n));
   }
@@ -139,15 +143,17 @@ const quote = (v: string) => `'${v.replace(/'/g, "\\'")}'`;
 // should not each read 15,000 rows.
 // ---------------------------------------------------------------------------
 
-let standardCache: { at: number; prices: Map<string, number> } | null = null;
+/** Keyed by upper-cased SKU; `sku` is Sitoo's own spelling, which is what a price list must be sent. */
+export type StandardPrices = Map<string, { sku: string; price: number }>;
+let standardCache: { at: number; prices: StandardPrices } | null = null;
 
-export async function sitooStandardPrices(fresh = false): Promise<Map<string, number>> {
+export async function sitooStandardPrices(fresh = false): Promise<StandardPrices> {
   if (!fresh && standardCache && Date.now() - standardCache.at < 10 * 60_000) return standardCache.prices;
   const lists = await listPricelists();
   const standard = lists.find((l) => l.pricelistname.trim().toLowerCase() === "standard") ?? lists.find((l) => l.pricelistid === 1);
   if (!standard) throw new Error("Sitoo has no Standard price list");
   const items = await listPricelistItems(standard.pricelistid);
-  const prices = new Map(items.map((i) => [i.sku.toUpperCase(), Number(i.moneyprice)]));
+  const prices: StandardPrices = new Map(items.map((i) => [i.sku.toUpperCase(), { sku: i.sku, price: Number(i.moneyprice) }]));
   standardCache = { at: Date.now(), prices };
   return prices;
 }
@@ -202,29 +208,36 @@ export async function planFlashSale(input: {
   const pasted = selection.skus;
   const colorways = pasted.length
     ? await prisma.colorway.findMany({
-        where: { colorwaySku: { in: pasted } },
+        where: { colorwaySku: { in: pasted, mode: "insensitive" } },
         select: { colorwaySku: true, name: true, style: { select: { styleName: true } }, variants: { select: { variantSku: true } } },
       })
     : [];
-  const variantSkuToGroup = new Map<string, { key: string; title: string }>();
+  // Keyed by upper-cased size SKU; `sku` keeps the master's spelling.
+  const variantSkuToGroup = new Map<string, { key: string; title: string; sku: string }>();
   for (const c of colorways)
     for (const v of c.variants)
-      variantSkuToGroup.set(v.variantSku.toUpperCase(), { key: c.colorwaySku, title: `${c.style.styleName} ${c.name}`.trim() });
+      variantSkuToGroup.set(v.variantSku.toUpperCase(), { key: c.colorwaySku, title: `${c.style.styleName} ${c.name}`.trim(), sku: v.variantSku });
   const cwSkus = new Set(colorways.map((c) => c.colorwaySku.toUpperCase()));
-  const looseSkus = pasted.filter((s) => !cwSkus.has(s));
+  const looseSkus = pasted.filter((s) => !cwSkus.has(s.toUpperCase()));
   // A loose size SKU the master knows still groups under its colourway.
   if (looseSkus.length) {
     const vs = await prisma.variant.findMany({
-      where: { variantSku: { in: looseSkus } },
+      where: { variantSku: { in: looseSkus, mode: "insensitive" } },
       select: { variantSku: true, colorway: { select: { colorwaySku: true, name: true, style: { select: { styleName: true } } } } },
     });
     for (const v of vs)
       variantSkuToGroup.set(v.variantSku.toUpperCase(), {
         key: v.colorway.colorwaySku,
         title: `${v.colorway.style.styleName} ${v.colorway.name}`.trim(),
+        sku: v.variantSku,
       });
   }
-  const wantedSkus = [...new Set([...variantSkuToGroup.keys(), ...looseSkus])];
+  // Spellings to look for: the master's where it knows the SKU, else as pasted.
+  const wanted = new Map<string, string>();
+  for (const [k, g] of variantSkuToGroup) wanted.set(k, g.sku);
+  for (const s of looseSkus) if (!wanted.has(s.toUpperCase())) wanted.set(s.toUpperCase(), s);
+  const wantedSkus = [...wanted.values()];
+  const looseUpper = new Set(looseSkus.map((s) => s.toUpperCase()));
 
   // 2. Shopify products: by criteria, and those carrying a wanted SKU.
   const productIds = new Set<string>();
@@ -240,10 +253,10 @@ export async function planFlashSale(input: {
   for (const id of skuToProduct.values()) productIds.add(id);
 
   const live = await fetchProducts([...productIds]);
-  const standard = doSitoo ? await sitooStandardPrices() : new Map<string, number>();
+  const standard: StandardPrices = doSitoo ? await sitooStandardPrices() : new Map();
 
   const sitooOf = (sku: string) => {
-    const p = standard.get(sku.toUpperCase());
+    const p = standard.get(sku.toUpperCase())?.price;
     if (!doSitoo || p == null || !(p > 0)) return { sitooPrice: p ?? null, sitooSalePrice: null };
     const sale = salePriceOf(p, percentOff, rounding);
     return { sitooPrice: p, sitooSalePrice: sale > 0 && sale < p ? sale : null };
@@ -260,12 +273,17 @@ export async function planFlashSale(input: {
       online = "skip";
       notes.push(`already marked down online (${markedDown[0].price}, was ${markedDown[0].compareAtPrice})`);
     }
-    if (p.status !== "ACTIVE") notes.push(`Shopify status ${p.status.toLowerCase()}`);
+    // Only live listings are marked down online. An archived or draft product
+    // is still discounted in the stores if they sell it.
+    if (p.status !== "ACTIVE") {
+      if (online === "apply") online = "skip";
+      notes.push(`not live online (${p.status.toLowerCase()})`);
+    }
     if (p.totalInventory <= 0) notes.push("no stock online");
 
     const variants: PlannedVariant[] = p.variants.map((v) => {
-      const sku = (v.sku ?? "").toUpperCase();
-      if (sku) covered.add(sku);
+      const sku = v.sku ?? "";
+      if (sku) covered.add(sku.toUpperCase());
       const base = Number(v.price);
       const sale = salePriceOf(base, percentOff, rounding);
       return {
@@ -303,15 +321,15 @@ export async function planFlashSale(input: {
   const unknownSkus: string[] = [];
   const storeOnly = new Map<string, PlannedProduct>();
   for (const sku of wantedSkus) {
-    if (covered.has(sku)) continue;
+    if (covered.has(sku.toUpperCase())) continue;
     const s = sitooOf(sku);
     if (s.sitooPrice == null) {
       // A colourway's size that simply is not anywhere is not worth listing;
       // a SKU somebody pasted is.
-      if (looseSkus.includes(sku)) unknownSkus.push(sku);
+      if (looseUpper.has(sku.toUpperCase())) unknownSkus.push(sku);
       continue;
     }
-    const g = variantSkuToGroup.get(sku) ?? { key: sku, title: sku };
+    const g = variantSkuToGroup.get(sku.toUpperCase()) ?? { key: sku, title: sku, sku };
     const row =
       storeOnly.get(g.key) ??
       ({

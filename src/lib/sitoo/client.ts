@@ -704,7 +704,10 @@ export async function setPricelistItems(
       { method: "PUT", body: JSON.stringify(batch) },
       target
     );
-    (res ?? []).forEach((r, j) => {
+    // Documented as one { statuscode, return } per item; anything else (a bare
+    // `true`) is taken as success rather than thrown after the write landed.
+    if (!Array.isArray(res)) continue;
+    res.forEach((r, j) => {
       if (r && r.statuscode && r.statuscode >= 300)
         failed.push({ sku: batch[j].sku, error: `${r.statuscode} ${r.message ?? JSON.stringify(r.return)}` });
     });
