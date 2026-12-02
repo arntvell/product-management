@@ -76,17 +76,19 @@ export function BulkToolbar({
     setSelectedFields(new Set(columns.map((c) => c.key)));
   };
 
+  // The bar is ink, so its buttons are `inverse` (offwhite on ink). `outline`
+  // is ink on ink here: the buttons were present and invisible.
   return (
     <div className="flex items-center gap-3 border-b border-line bg-ink px-4 py-2 text-offwhite">
       <span className="text-meta uppercase tabular-nums">
         {selectedCount} product{selectedCount !== 1 ? "s" : ""} selected
       </span>
-      <Button size="sm" variant="outline" onClick={onBulkApply}>
+      <Button size="sm" variant="inverse" onClick={onBulkApply}>
         Bulk Apply Value
       </Button>
       <Popover open={addTagOpen} onOpenChange={setAddTagOpen}>
         <PopoverTrigger asChild>
-          <Button size="sm" variant="outline">
+          <Button size="sm" variant="inverse">
             Add Tag
           </Button>
         </PopoverTrigger>
@@ -138,7 +140,7 @@ export function BulkToolbar({
       </Popover>
       <Popover open={copyDownOpen} onOpenChange={setCopyDownOpen}>
         <PopoverTrigger asChild>
-          <Button size="sm" variant="outline">
+          <Button size="sm" variant="inverse">
             Copy Down
           </Button>
         </PopoverTrigger>
@@ -185,7 +187,7 @@ export function BulkToolbar({
       </Popover>
       <Button
         size="sm"
-        variant="ghost"
+        variant="inverse"
         onClick={onClearSelection}
         className="ml-auto"
       >

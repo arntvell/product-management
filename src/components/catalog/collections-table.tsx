@@ -291,12 +291,12 @@ export function CollectionsTable({
               <option key={c} value={c}>{c}</option>
             ))}
           </select>
-          <Button size="sm" className="h-8 text-fine" disabled={busy} onClick={() => openPreview(false)}>
+          <Button size="sm" variant="inverse" className="h-8 text-fine" disabled={busy} onClick={() => openPreview(false)}>
             Carry into {season}…
           </Button>
           <Button
             size="sm"
-            variant="outline"
+            variant="inverse"
             className="h-8 text-fine"
             disabled={busy}
             onClick={() => openPreview(true)}
