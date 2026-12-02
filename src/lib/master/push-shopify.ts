@@ -11,6 +11,7 @@ import {
   METAFIELDS_DELETE_MUTATION,
 } from "@/lib/shopify/mutations";
 import { METAFIELD_NAMESPACE } from "@/lib/constants";
+import { skusInLiveFlashSale } from "@/lib/flash-sales/run";
 import { getColorwayForPublish, buildShopifyPreview } from "./publish";
 import {
   shopifyMissing,
@@ -503,11 +504,14 @@ export async function pushColorwayToShopify(
     // than trusting productSet to leave an omitted compareAtPrice alone.
     // Mainline is not affected: it goes through the selective update, which
     // only writes a price the master changed.
-    if (isVintage) {
+    // A flash sale (src/lib/flash-sales) is kept the same way, mainline too.
+    const inFlash = await skusInLiveFlashSale(variants.map((v) => v.inventoryItem.sku));
+    if (isVintage || inFlash.size) {
       const liveBySku = new Map(
         (live.product?.variants.nodes ?? []).filter((n) => n.sku).map((n) => [n.sku!.toUpperCase(), n])
       );
       for (const v of variants) {
+        if (!isVintage && !inFlash.has(v.inventoryItem.sku.toUpperCase())) continue;
         const lv = liveBySku.get(v.inventoryItem.sku.toUpperCase());
         if (!lv?.compareAtPrice || !(Number(lv.compareAtPrice) > Number(lv.price))) continue;
         Object.assign(v, { price: lv.price, compareAtPrice: lv.compareAtPrice });

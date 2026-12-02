@@ -1273,3 +1273,110 @@ model FlatRequest {
   @@index([doneAt])
   @@index([colorwayId])
 }
+
+// ---------------------------------------------------------------------------
+// Flash sales
+// ---------------------------------------------------------------------------
+
+/// One timed markdown: a percentage off a set of products, online and in the
+/// stores, for a window (24h by default). The cron starts and ends it.
+///
+/// Online it is the vintage sale's mechanism: price lowered, the old price kept
+/// as compareAtPrice, tags added/removed, and every one of those undone at the
+/// end from what was recorded at the start. In the stores it is the mechanism
+/// past seasonal sales used: a Sitoo price list holding the sale prices, tagged,
+/// and a type-400 voucher (PricelistActivate) that turns it on for the window.
+///
+/// The product list is resolved when the sale STARTS, not when it is saved:
+/// prices and stock move between planning and the day.
+model FlashSale {
+  id         String          @id @default(cuid())
+  name       String
+  startsAt   DateTime
+  endsAt     DateTime
+  percentOff Int
+  /// Round the sale price to the nearest N kroner (10 = 1049.30 → 1050).
+  rounding   Int             @default(10)
+  /// "SHOPIFY" | "SITOO"
+  channels   String[]
+  /// { skus, collectionIds, vendors, productTypes, tags } — see flash-sales/select.ts
+  selection  Json
+  tagsAdd    String[]
+  tagsRemove String[]
+  state      FlashSaleState  @default(DRAFT)
+
+  /// Sitoo objects this sale created, so the end (and a retry) finds them.
+  sitooPricelistId Int?
+  sitooVoucherId   Int?
+  sitooTag         String?
+  /// What happened in the stores, in a sentence.
+  sitooResult      String?
+
+  /// The cron claims a sale before working on it, so "Start now" and the cron
+  /// cannot both apply it. A claim older than its expiry is abandoned.
+  claimedUntil DateTime?
+  startedAt    DateTime?
+  endedAt      DateTime?
+  lastResult   String?
+  createdBy    String?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  products FlashSaleProduct[]
+
+  @@index([state, startsAt])
+  @@index([state, endsAt])
+}
+
+enum FlashSaleState {
+  DRAFT // being planned; the cron ignores it
+  SCHEDULED // will start at startsAt
+  STARTING // being applied (may take several cron runs)
+  LIVE
+  ENDING // being restored
+  ENDED
+  CANCELLED
+}
+
+/// One Shopify product in a sale, with what the sale changed about it.
+model FlashSaleProduct {
+  id               String    @id @default(cuid())
+  saleId           String
+  sale             FlashSale @relation(fields: [saleId], references: [id], onDelete: Cascade)
+  /// Null for a product the stores sell that is not on Shopify: it goes in the
+  /// Sitoo price list only. Grouped by its colourway SKU then (`groupKey`).
+  shopifyProductId String?
+  groupKey         String
+  title            String
+  handle           String?
+  /// Tags this sale ADDED (were not there before) and REMOVED (were there) —
+  /// exactly what the end puts back, nothing a person did meanwhile.
+  tagsAdded        String[]
+  tagsRemoved      String[]
+  /// PENDING | APPLIED | SKIPPED | FAILED | RESTORED | KEPT (changed during the sale; left alone)
+  state            String    @default("PENDING")
+  note             String?
+  variants         FlashSaleVariant[]
+
+  @@unique([saleId, groupKey])
+}
+
+model FlashSaleVariant {
+  id               String           @id @default(cuid())
+  productId        String
+  product          FlashSaleProduct @relation(fields: [productId], references: [id], onDelete: Cascade)
+  sku              String
+  shopifyVariantId String?
+  /// Shopify before the sale (compareAtPrice is usually null), and the online
+  /// sale price. Null when the SKU is not on Shopify.
+  origPrice        Decimal?         @db.Decimal(14, 2)
+  origCompareAt    Decimal?         @db.Decimal(14, 2)
+  salePrice        Decimal?         @db.Decimal(14, 2)
+  /// The till's own price (Sitoo Standard list) and its sale price; null when
+  /// Sitoo does not sell this SKU.
+  sitooPrice       Decimal?         @db.Decimal(14, 2)
+  sitooSalePrice   Decimal?         @db.Decimal(14, 2)
+
+  @@index([productId])
+  @@index([sku])
+}

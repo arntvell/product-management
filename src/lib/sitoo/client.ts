@@ -619,3 +619,128 @@ export async function deleteProduct(productId: number, target?: SitooTarget): Pr
     );
   await call(`/products/${productId}`, { method: "DELETE" }, resolved);
 }
+
+// ---------------------------------------------------------------------------
+// Price lists and vouchers — flash sales (src/lib/flash-sales).
+//
+// How Livid's seasonal sales have run in the stores (read from production
+// 2026-12-02): a price list per sale ("SS26 Sale", tag SS26) holding the sale
+// price per SKU, and a type-400 voucher, PricelistActivate, whose
+// `pricelisttags` names that tag. No code, so the till applies it on its own.
+// When a SKU sits in several active lists the lowest price wins.
+//
+// These calls only ever CREATE lists and vouchers and switch them off. They do
+// not touch products, so none of the family-replacement hazards above apply.
+// ---------------------------------------------------------------------------
+
+export interface SitooPricelist {
+  pricelistid: number;
+  pricelistname: string;
+  pricelistdescription?: string | null;
+  active: boolean;
+  currencycode?: string | null;
+  tags: string[];
+}
+
+export interface SitooPricelistItem {
+  sku: string;
+  moneyprice: string;
+}
+
+export async function listPricelists(target?: SitooTarget): Promise<SitooPricelist[]> {
+  const res = await call<{ items: SitooPricelist[] }>(`/pricelists?num=100`, undefined, target);
+  return res?.items ?? [];
+}
+
+/** Every item in a price list. The Standard list is ~15,000 rows: ~15 requests. */
+export async function listPricelistItems(
+  pricelistId: number,
+  target?: SitooTarget
+): Promise<SitooPricelistItem[]> {
+  const out: SitooPricelistItem[] = [];
+  for (let start = 0; ; start += 1000) {
+    const page = await call<{ items: SitooPricelistItem[] }>(
+      `/pricelists/${pricelistId}/pricelistitems?start=${start}&num=1000`,
+      undefined,
+      target
+    );
+    const items = page?.items ?? [];
+    out.push(...items);
+    if (items.length < 1000) break;
+  }
+  return out;
+}
+
+/** Returns the new id. Sitoo allows 100 price lists in all. */
+export async function createPricelist(
+  body: { pricelistname: string; pricelistdescription?: string; active: boolean; currencycode: string; tags: string[] },
+  target?: SitooTarget
+): Promise<number> {
+  return call<number>(`/pricelists`, { method: "POST", body: JSON.stringify(body) }, target);
+}
+
+export async function updatePricelist(
+  pricelistId: number,
+  patch: Partial<Pick<SitooPricelist, "active" | "pricelistname" | "pricelistdescription">>,
+  target?: SitooTarget
+): Promise<void> {
+  await call(`/pricelists/${pricelistId}`, { method: "PUT", body: JSON.stringify(patch) }, target);
+}
+
+/**
+ * Set items, in batches. Each item answers on its own; a refusal for one SKU
+ * comes back as its own statuscode, so the failures are returned, not thrown.
+ */
+export async function setPricelistItems(
+  pricelistId: number,
+  items: SitooPricelistItem[],
+  target?: SitooTarget
+): Promise<{ sku: string; error: string }[]> {
+  const failed: { sku: string; error: string }[] = [];
+  for (let i = 0; i < items.length; i += 500) {
+    const batch = items.slice(i, i + 500);
+    const res = await call<{ statuscode?: number; return?: unknown; message?: string }[]>(
+      `/pricelists/${pricelistId}/pricelistitems`,
+      { method: "PUT", body: JSON.stringify(batch) },
+      target
+    );
+    (res ?? []).forEach((r, j) => {
+      if (r && r.statuscode && r.statuscode >= 300)
+        failed.push({ sku: batch[j].sku, error: `${r.statuscode} ${r.message ?? JSON.stringify(r.return)}` });
+    });
+  }
+  return failed;
+}
+
+export interface SitooVoucher {
+  voucherid: number;
+  vouchername: string;
+  vouchertype: number;
+  activepos?: boolean;
+  active?: boolean;
+  datestart?: number | null;
+  dateend?: number | null;
+  pricelisttags?: string[];
+  priority?: number;
+  voucherstate?: number;
+}
+
+export async function getVoucher(voucherId: number, target?: SitooTarget): Promise<SitooVoucher> {
+  return call<SitooVoucher>(`/vouchers/${voucherId}`, undefined, target);
+}
+
+/** Returns the new id. */
+export async function createVoucher(
+  body: Omit<SitooVoucher, "voucherid" | "voucherstate">,
+  target?: SitooTarget
+): Promise<number> {
+  return call<number>(`/vouchers`, { method: "POST", body: JSON.stringify(body) }, target);
+}
+
+export async function updateVoucher(
+  voucherId: number,
+  patch: Partial<Omit<SitooVoucher, "voucherid" | "vouchertype" | "voucherstate">>,
+  target?: SitooTarget
+): Promise<void> {
+  await call(`/vouchers/${voucherId}`, { method: "PUT", body: JSON.stringify(patch) }, target);
+}

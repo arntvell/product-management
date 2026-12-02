@@ -36,6 +36,7 @@ import {
   PRODUCT_VARIANTS_BULK_UPDATE_MUTATION,
 } from "@/lib/shopify/mutations";
 import { METAFIELD_NAMESPACE } from "@/lib/constants";
+import { skusInLiveFlashSale } from "@/lib/flash-sales/run";
 import { buildShopifyPreview, getColorwayForPublish } from "./publish";
 import { attachFilesToProduct, ensureShopifyFiles, knownFileIds } from "./shopify-media";
 
@@ -594,7 +595,14 @@ export async function applyShopifyUpdate(
       if (c.key === "price") {
         // Only the sizes the master holds. A size Shopify sells that the master
         // does not keep its own price — the master has no claim on it.
-        for (const [sku, n] of bySku) if (masterSkus.has(sku)) row(n.id).price = current.price;
+        // A size a live flash sale has marked down keeps its sale price: the
+        // sale's end restores the price it recorded at the start, so a new
+        // master price lands with the next push after the sale.
+        const inFlash = await skusInLiveFlashSale([...masterSkus]);
+        for (const [sku, n] of bySku)
+          if (masterSkus.has(sku) && !inFlash.has(sku.toUpperCase())) row(n.id).price = current.price;
+        if (inFlash.size)
+          warnings.push(`Price left alone on ${inFlash.size} size(s) in a live flash sale; push again after it ends.`);
         const other = live.variants.nodes.filter((n) => !n.sku || !masterSkus.has(n.sku)).length;
         if (other) warnings.push(`Price left alone on ${other} Shopify size(s) the master does not hold.`);
       } else {
