@@ -1,4 +1,3 @@
-◇ injected env (38) from .env.local // tip: ◈ encrypted .env [www.dotenvx.com]
 -- CreateEnum
 CREATE TYPE "FlashSaleState" AS ENUM ('DRAFT', 'SCHEDULED', 'STARTING', 'LIVE', 'ENDING', 'ENDED', 'CANCELLED');
 
