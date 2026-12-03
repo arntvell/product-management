@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useCallback, useEffect, useRef, type SetStateAction } from "react";
+import React, { useState, useCallback, useEffect, useMemo, useRef, type SetStateAction } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { toast } from "sonner";
 import { ArrowUpDown, ArrowUp, ArrowDown } from "lucide-react";
@@ -537,6 +537,39 @@ export function ProductTable({
     [selectedIds, products, dirtyProductProps, onProductPropChange]
   );
 
+  // Bulk tag removal: drop the tag from every selected product that has it.
+  const handleBulkRemoveTag = useCallback(
+    (tag: string) => {
+      if (!tag || selectedIds.size === 0) return;
+      let removed = 0;
+      for (const id of selectedIds) {
+        const product = products.find((p) => p.id === id);
+        if (!product) continue;
+        const current = dirtyProductProps.get(id)?.tags ?? product.tags;
+        if (!current.includes(tag)) continue;
+        onProductPropChange(id, "tags", current.filter((t) => t !== tag));
+        removed++;
+      }
+      toast.success(
+        removed > 0
+          ? `Removed "${tag}" from ${removed} product${removed !== 1 ? "s" : ""} — save to apply`
+          : `None of the selected products has "${tag}"`
+      );
+    },
+    [selectedIds, products, dirtyProductProps, onProductPropChange]
+  );
+
+  // Tags on the selected products (as edited), most common first — what
+  // Remove Tag offers.
+  const selectedTags = useMemo(() => {
+    const n = new Map<string, number>();
+    for (const p of products) {
+      if (!selectedIds.has(p.id)) continue;
+      for (const t of dirtyProductProps.get(p.id)?.tags ?? p.tags) n.set(t, (n.get(t) ?? 0) + 1);
+    }
+    return [...n].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([tag, count]) => ({ tag, count }));
+  }, [products, selectedIds, dirtyProductProps]);
+
   const handleCopyDown = useCallback(
     (fields: MetafieldKey[]) => {
       if (selectedIds.size < 2 || fields.length === 0) return;
@@ -643,6 +676,8 @@ export function ProductTable({
         onBulkApply={() => setBulkApplyOpen(true)}
         onCopyDown={handleCopyDown}
         onAddTag={handleBulkAddTag}
+        onRemoveTag={handleBulkRemoveTag}
+        selectedTags={selectedTags}
         allTags={allTags}
         columns={columns}
       />

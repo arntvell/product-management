@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { PageHeader } from "@/components/ui/page-header";
@@ -80,6 +80,23 @@ function toLocalInput(d: Date): string {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
 }
 
+/** Midnight tonight, in the browser's zone. */
+function nextMidnight(): Date {
+  const d = new Date();
+  d.setDate(d.getDate() + 1);
+  d.setHours(0, 0, 0, 0);
+  return d;
+}
+
+/** Sales run every other day: the slot after the last one planned, or tonight. */
+function nextSlot(sales: Sale[]): Date {
+  const planned = sales
+    .filter((s) => ["SCHEDULED", "STARTING", "LIVE"].includes(s.state))
+    .map((s) => new Date(s.startsAt).getTime());
+  const after = planned.length ? new Date(Math.max(...planned) + 2 * 86_400_000) : nextMidnight();
+  return after.getTime() > Date.now() ? after : nextMidnight();
+}
+
 const splitList = (s: string) => [...new Set(s.split(/[\n,;\t]+/).map((x) => x.trim()).filter(Boolean))];
 
 async function api<T>(url: string, init?: RequestInit): Promise<T> {
@@ -107,8 +124,11 @@ export function FlashSalesPage() {
   // The sale
   const [name, setName] = useState("");
   const [percent, setPercent] = useState("30");
-  const [startMode, setStartMode] = useState<"now" | "later">("now");
-  const [start, setStart] = useState(() => toLocalInput(new Date(Date.now() + 3_600_000)));
+  const [startMode, setStartMode] = useState<"now" | "later">("later");
+  const [start, setStart] = useState(() => toLocalInput(nextMidnight()));
+  const startTouched = useRef(false);
+  /** The scheduled or draft sale loaded into the form, when editing one. */
+  const [editing, setEditing] = useState<Sale | null>(null);
   const [hours, setHours] = useState("24");
   const [tags, setTags] = useState("flash_sale");
   const [online, setOnline] = useState(true);
@@ -122,7 +142,9 @@ export function FlashSalesPage() {
   const [category, setCategory] = useState("");
   const [minStock, setMinStock] = useState("");
   const [sort, setSort] = useState<SortKey>("stock");
-  const [picked, setPicked] = useState<Map<string, StockCandidate>>(new Map());
+  // Keyed by colourway SKU. Null when the product is not in the list shown
+  // (an edited sale's product from another season): kept, not lost.
+  const [picked, setPicked] = useState<Map<string, StockCandidate | null>>(new Map());
 
   const stock = useQuery<StockCandidates>({
     queryKey: ["flash-stock", season],
@@ -136,7 +158,7 @@ export function FlashSalesPage() {
 
   const rows = useMemo(() => {
     const q = search.trim().toLowerCase();
-    const min = Number(minStock) || 0;
+    const min = Number(minStock) || 1; // nothing on hand, nothing to sell
     const out = all.filter(
       (r) =>
         r.onHand >= min &&
@@ -163,11 +185,42 @@ export function FlashSalesPage() {
   const inOtherSale = useMemo(() => {
     const m = new Map<string, string>();
     for (const s of sales.data?.sales ?? []) {
-      if (!["SCHEDULED", "STARTING", "LIVE"].includes(s.state)) continue;
-      for (const sku of s.selection.skus ?? []) m.set(sku.toUpperCase(), s.name);
+      if (!["SCHEDULED", "STARTING", "LIVE"].includes(s.state) || s.id === editing?.id) continue;
+      for (const sku of s.selection.skus ?? []) {
+        const k = sku.toUpperCase();
+        const label = `${s.name} (${fmtDay(new Date(s.startsAt))})`;
+        m.set(k, m.has(k) ? `${m.get(k)}, ${label}` : label);
+      }
     }
     return m;
-  }, [sales.data]);
+  }, [sales.data, editing]);
+
+  // Until a start is typed, offer the next free every-other-day slot.
+  useEffect(() => {
+    if (sales.data && !startTouched.current && !editing) setStart(toLocalInput(nextSlot(sales.data.sales)));
+  }, [sales.data, editing]);
+
+  const resetForm = () => {
+    setEditing(null);
+    setPicked(new Map());
+    setName("");
+  };
+
+  const loadSale = (s: Sale) => {
+    const bySku = new Map(all.map((r) => [r.colorwaySku.toUpperCase(), r]));
+    setEditing(s);
+    setName(s.name);
+    setPercent(String(s.percentOff));
+    setStartMode("later");
+    setStart(toLocalInput(new Date(s.startsAt)));
+    startTouched.current = true;
+    setHours(String(Math.round(((+new Date(s.endsAt) - +new Date(s.startsAt)) / 3_600_000) * 100) / 100));
+    setTags(s.tagsAdd.join(", "));
+    setOnline(s.channels.includes("SHOPIFY"));
+    setStores(s.channels.includes("SITOO"));
+    setPicked(new Map((s.selection.skus ?? []).map((sku) => [bySku.get(sku.toUpperCase())?.colorwaySku ?? sku, bySku.get(sku.toUpperCase()) ?? null])));
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  };
 
   const toggle = (r: StockCandidate) =>
     setPicked((p) => {
@@ -191,7 +244,8 @@ export function FlashSalesPage() {
   // page left open does not shorten a "now" sale.
   const saleWindow = (from: Date) => ({ startsAt: from, endsAt: new Date(from.getTime() + (Number(hours) || 0) * 3_600_000) });
   const { endsAt } = saleWindow(startMode === "now" ? new Date() : new Date(start));
-  const pickedStock = [...picked.values()].reduce((n, r) => n + r.onHand, 0);
+  const pickedStock = [...picked.values()].reduce((n, r) => n + (r?.onHand ?? 0), 0);
+  const pickedElsewhere = [...picked.values()].filter((r) => r === null).length;
 
   const push = async () => {
     const { startsAt, endsAt } = saleWindow(startMode === "now" ? new Date() : new Date(start));
@@ -208,7 +262,9 @@ export function FlashSalesPage() {
               ? "Hours must be more than 0."
               : startMode === "later" && Number.isNaN(startsAt.getTime())
                 ? "Pick a start time."
-                : null;
+                : startMode === "later" && startsAt.getTime() < Date.now() - 60_000
+                  ? "The start time has passed — pick a later one, or Now."
+                  : null;
     if (problem) {
       toast.error(problem);
       return;
@@ -216,7 +272,8 @@ export function FlashSalesPage() {
 
     const where = channels.map((c) => (c === "SHOPIFY" ? "online" : "in the stores")).join(" and ");
     const when = startMode === "now" ? "now" : fmtWhen(startsAt);
-    if (!confirm(`Push "${name.trim()}": −${pct}% on ${picked.size} product(s) ${where}.\nStarts ${when}, ends ${fmtWhen(endsAt)}.`)) return;
+    const verb = startMode === "now" ? "Push" : editing ? "Save" : "Schedule";
+    if (!confirm(`${verb} "${name.trim()}": −${pct}% on ${picked.size} product(s) ${where}.\nStarts ${when}, ends ${fmtWhen(endsAt)}.`)) return;
 
     setBusy(true);
     try {
@@ -230,20 +287,33 @@ export function FlashSalesPage() {
         selection: { skus: [...picked.keys()] },
         tagsAdd: splitList(tags),
         tagsRemove: [],
+      };
+      const act = (id: string, action: string) =>
+        api<{ result: string }>(`/api/flash-sales/${id}`, { method: "POST", body: JSON.stringify({ action }) });
+      let id: string;
+      if (editing) {
+        await api(`/api/flash-sales/${editing.id}`, { method: "PUT", body: JSON.stringify(body) });
+        id = editing.id;
+        if (startMode === "later" && editing.state === "DRAFT") await act(id, "schedule");
+      } else {
         // "Now" is created as a draft and started here, so the five-minute
         // job does not race this request for it.
-        schedule: startMode === "later",
-      };
-      const { sale } = await api<{ sale: Sale }>("/api/flash-sales", { method: "POST", body: JSON.stringify(body) });
+        const r = await api<{ sale: Sale }>("/api/flash-sales", {
+          method: "POST",
+          body: JSON.stringify({ ...body, schedule: startMode === "later" }),
+        });
+        id = r.sale.id;
+      }
       if (startMode === "now") {
         toast.message("Pushing prices and tags…");
-        const r = await api<{ result: string }>(`/api/flash-sales/${sale.id}`, { method: "POST", body: JSON.stringify({ action: "start" }) });
-        toast.success(r.result);
+        toast.success((await act(id, "start")).result);
       } else {
-        toast.success(`Scheduled for ${fmtWhen(startsAt)}`);
+        // Ready for the next one: same discount and length, two days on.
+        const next = new Date(startsAt.getTime() + 2 * 86_400_000);
+        if (!editing) setStart(toLocalInput(next));
+        toast.success(editing ? `Saved · starts ${fmtWhen(startsAt)}` : `Scheduled for ${fmtWhen(startsAt)}. Next one is set to ${fmtWhen(next)}.`);
       }
-      setPicked(new Map());
-      setName("");
+      resetForm();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err));
     } finally {
@@ -252,7 +322,7 @@ export function FlashSalesPage() {
     }
   };
 
-  const pushLabel = busy ? "Pushing…" : startMode === "now" ? "Push now" : "Schedule";
+  const pushLabel = busy ? "Working…" : startMode === "now" ? "Push now" : editing ? "Save changes" : "Schedule";
 
   return (
     <>
@@ -267,16 +337,25 @@ export function FlashSalesPage() {
       <div className="flex flex-col gap-4 px-8 py-6">
         {/* 1. The sale */}
         <Panel
-          title="Sale"
+          title={editing ? `Editing: ${editing.name}` : "New sale"}
           description={
             picked.size
-              ? `${picked.size} product(s) picked · ${pickedStock.toLocaleString("nb-NO")} units on hand`
+              ? `${picked.size} product(s) picked · ${pickedStock.toLocaleString("nb-NO")} units on hand${
+                  pickedElsewhere ? ` (${pickedElsewhere} not in the season shown)` : ""
+                }`
               : "Pick products in the list below"
           }
           actions={
-            <Button onClick={push} disabled={busy || !picked.size}>
-              {pushLabel}
-            </Button>
+            <>
+              {editing && (
+                <Button variant="ghost" onClick={resetForm} disabled={busy}>
+                  Stop editing
+                </Button>
+              )}
+              <Button onClick={push} disabled={busy || !picked.size}>
+                {pushLabel}
+              </Button>
+            </>
           }
         >
           <div className="grid gap-4 md:grid-cols-6">
@@ -286,16 +365,25 @@ export function FlashSalesPage() {
             <Field label="Percent off" hint={`Rounded to nearest ${ROUNDING} kr`}>
               <Input inputMode="numeric" value={percent} onChange={(e) => setPercent(e.target.value)} />
             </Field>
-            <Field label="Starts">
+            <Field label="Starts" hint={startMode === "later" && !editing ? "Next free slot, every other day" : undefined}>
               <select
                 className="h-10 w-full border border-line bg-paper px-3 text-body"
                 value={startMode}
                 onChange={(e) => setStartMode(e.target.value as "now" | "later")}
               >
+                <option value="later">Schedule</option>
                 <option value="now">Now</option>
-                <option value="later">At a set time</option>
               </select>
-              {startMode === "later" && <Input type="datetime-local" value={start} onChange={(e) => setStart(e.target.value)} />}
+              {startMode === "later" && (
+                <Input
+                  type="datetime-local"
+                  value={start}
+                  onChange={(e) => {
+                    startTouched.current = true;
+                    setStart(e.target.value);
+                  }}
+                />
+              )}
             </Field>
             <Field label="Hours" hint={Number.isNaN(endsAt.getTime()) ? "" : `Ends ${fmtWhen(endsAt)}`}>
               <Input inputMode="decimal" value={hours} onChange={(e) => setHours(e.target.value)} />
@@ -318,7 +406,7 @@ export function FlashSalesPage() {
         <Panel title="Products" description={`Live online and in the stores. Stock from Loom; sold is the last ${days} days.`} flush>
           <div className="flex flex-wrap gap-2 border-b border-line p-4">
             <Input className="min-w-48 flex-1" placeholder="Search name, brand, SKU" value={search} onChange={(e) => setSearch(e.target.value)} />
-            <FilterSelect label="Season" value={season || stock.data?.season || ""} onChange={setSeason} options={stock.data?.seasons ?? []} />
+            <FilterSelect label="Season" value={season || stock.data?.season || ""} onChange={setSeason} options={stock.data?.seasons ?? []} names={{ NOW: "Selling now", ALL: "All seasons" }} />
             <FilterSelect label="Brand" value={brand} onChange={setBrand} options={brands} all="All brands" />
             <FilterSelect label="Category" value={category} onChange={setCategory} options={categories} all="All categories" />
             <Input className="w-28" inputMode="numeric" placeholder="Min stock" value={minStock} onChange={(e) => setMinStock(e.target.value)} />
@@ -374,8 +462,9 @@ export function FlashSalesPage() {
                       <span className="truncate text-body">{r.title}</span>
                       <span className="truncate text-fine text-muted-foreground">
                         {r.brand}
-                        {r.category ? ` · ${r.category}` : ""} · {r.colorwaySku}
-                        {other ? ` · already in "${other}"` : ""}
+                        {r.category ? ` · ${r.category}` : ""} · {r.season} · {r.colorwaySku}
+                        {!r.online ? " · stores only" : !r.inStores ? " · online only" : ""}
+                        {other ? ` · also in ${other}` : ""}
                       </span>
                     </span>
                     <span className={cn(gridNumeric, "w-32 text-body")}>
@@ -397,7 +486,13 @@ export function FlashSalesPage() {
         </Panel>
 
         {/* 3. What has been pushed */}
-        <SalesList sales={sales.data?.sales ?? []} loading={sales.isLoading} onChanged={() => qc.invalidateQueries({ queryKey: ["flash-sales"] })} />
+        <SalesList
+          sales={sales.data?.sales ?? []}
+          loading={sales.isLoading}
+          editingId={editing?.id ?? null}
+          onEdit={loadSale}
+          onChanged={() => qc.invalidateQueries({ queryKey: ["flash-sales"] })}
+        />
       </div>
     </>
   );
@@ -449,44 +544,83 @@ function FilterSelect({
 // Sales pushed: live and coming first, then the rest
 // ---------------------------------------------------------------------------
 
-const ORDER: Record<SaleState, number> = { STARTING: 0, LIVE: 0, ENDING: 0, SCHEDULED: 1, DRAFT: 2, ENDED: 3, CANCELLED: 4 };
+const UPCOMING: SaleState[] = ["STARTING", "LIVE", "ENDING", "SCHEDULED", "DRAFT"];
 
-function SalesList({ sales, loading, onChanged }: { sales: Sale[]; loading: boolean; onChanged: () => void }) {
+function SalesList({
+  sales,
+  loading,
+  editingId,
+  onEdit,
+  onChanged,
+}: {
+  sales: Sale[];
+  loading: boolean;
+  editingId: string | null;
+  onEdit: (s: Sale) => void;
+  onChanged: () => void;
+}) {
   const [openId, setOpenId] = useState<string | null>(null);
-  const sorted = useMemo(
-    () => [...sales].sort((a, b) => ORDER[a.state] - ORDER[b.state] || +new Date(b.startsAt) - +new Date(a.startsAt)),
-    [sales]
+  const [showPast, setShowPast] = useState(false);
+
+  // Live and coming sales in date order, a heading per day: the calendar.
+  // Ended and cancelled ones below, newest first, folded away.
+  const { days, past } = useMemo(() => {
+    const coming = sales.filter((s) => UPCOMING.includes(s.state)).sort((a, b) => +new Date(a.startsAt) - +new Date(b.startsAt));
+    const byDay = new Map<string, Sale[]>();
+    for (const s of coming) {
+      const k = fmtDay(new Date(s.startsAt));
+      byDay.set(k, [...(byDay.get(k) ?? []), s]);
+    }
+    return {
+      days: [...byDay],
+      past: sales.filter((s) => !UPCOMING.includes(s.state)).sort((a, b) => +new Date(b.startsAt) - +new Date(a.startsAt)),
+    };
+  }, [sales]);
+  const open = sales.find((s) => s.id === openId) ?? null;
+
+  const row = (s: Sale) => (
+    <button
+      key={s.id}
+      type="button"
+      onClick={() => setOpenId(s.id === openId ? null : s.id)}
+      className={cn(gridRow, (s.id === openId || s.id === editingId) && gridRowSelected, "flex w-full flex-col items-start gap-1 px-5 py-3 text-left")}
+    >
+      <span className="flex w-full items-center justify-between gap-2">
+        <span className="truncate text-body">{s.name}</span>
+        <StatusBadge {...STATE_BADGE[s.state]} />
+      </span>
+      <span className="text-fine text-muted-foreground">
+        −{s.percentOff}% · {productCount(s)} product(s) · {fmtTime(new Date(s.startsAt))} → {fmtWhen(new Date(s.endsAt))}
+      </span>
+    </button>
   );
-  const open = sorted.find((s) => s.id === openId) ?? null;
 
   return (
     <div className="grid gap-4 lg:grid-cols-[minmax(280px,380px)_1fr]">
-      <Panel title="Sales" flush>
+      <Panel title="Calendar" flush>
         {loading && <p className="p-5 text-body text-muted-foreground">Loading…</p>}
-        {!loading && !sorted.length && <p className="p-5 text-body text-muted-foreground">Nothing pushed yet.</p>}
-        {sorted.map((s) => (
-          <button
-            key={s.id}
-            type="button"
-            onClick={() => setOpenId(s.id === openId ? null : s.id)}
-            className={cn(gridRow, s.id === openId && gridRowSelected, "flex w-full flex-col items-start gap-1 px-5 py-3 text-left")}
-          >
-            <span className="flex w-full items-center justify-between gap-2">
-              <span className="truncate text-body">{s.name}</span>
-              <StatusBadge {...STATE_BADGE[s.state]} />
-            </span>
-            <span className="text-fine text-muted-foreground">
-              −{s.percentOff}% · {productCount(s)} product(s) · {fmtWhen(new Date(s.startsAt))} → {fmtWhen(new Date(s.endsAt))}
-            </span>
-          </button>
+        {!loading && !days.length && <p className="p-5 text-body text-muted-foreground">Nothing live or scheduled.</p>}
+        {days.map(([day, list]) => (
+          <div key={day}>
+            <div className={cn(gridHead, "static px-5 py-2")}>{day}</div>
+            {list.map(row)}
+          </div>
         ))}
+        {past.length > 0 && (
+          <>
+            <button type="button" onClick={() => setShowPast((v) => !v)} className={cn(gridHead, "static w-full px-5 py-2 text-left")}>
+              {showPast ? "Hide" : "Show"} earlier · {past.length}
+            </button>
+            {showPast && past.map(row)}
+          </>
+        )}
       </Panel>
       <div className="min-w-0">
         {open ? (
-          <SaleResults key={open.id} sale={open} onChanged={onChanged} />
+          <SaleResults key={open.id} sale={open} onChanged={onChanged} onEdit={() => onEdit(open)} />
         ) : (
           <Panel>
-            <p className="text-body text-muted-foreground">Pick a sale to see what was changed, or to end it early.</p>
+            <p className="text-body text-muted-foreground">Pick a sale to see it, edit it before it starts, or end it early.</p>
           </Panel>
         )}
       </div>
@@ -494,7 +628,7 @@ function SalesList({ sales, loading, onChanged }: { sales: Sale[]; loading: bool
   );
 }
 
-function SaleResults({ sale, onChanged }: { sale: Sale; onChanged: () => void }) {
+function SaleResults({ sale, onChanged, onEdit }: { sale: Sale; onChanged: () => void; onEdit: () => void }) {
   const [busy, setBusy] = useState(false);
   const { data, refetch } = useQuery<{ sale: SaleDetail }>({
     queryKey: ["flash-sale", sale.id, sale.state],
@@ -542,6 +676,11 @@ function SaleResults({ sale, onChanged }: { sale: Sale; onChanged: () => void })
           {sale.state === "STARTING" && (
             <Button variant="outline" size="sm" disabled={busy} onClick={() => action("start", "Carry on starting this sale now?")}>
               Continue starting
+            </Button>
+          )}
+          {["DRAFT", "SCHEDULED"].includes(sale.state) && (
+            <Button size="sm" disabled={busy} onClick={onEdit}>
+              Edit
             </Button>
           )}
           {["DRAFT", "SCHEDULED"].includes(sale.state) && (

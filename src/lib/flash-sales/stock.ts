@@ -1,16 +1,28 @@
-// Candidates for a flash sale: products on sale BOTH online and in the stores,
-// ranked by how much stock is sitting there. Feeds the slide-in on the flash
-// sales page.
+// Candidates for a flash sale: products on sale online, in the stores, or both,
+// ranked by how much stock is sitting there.
 //
-// "On sale online" = live on Shopify (master status ACTIVE and published).
-// "In the stores"  = linked to a Sitoo product. Stock is Loom's on-hand, the one
-// place warehouse and stores are whole. Ranked by on-hand: the simplest measure
-// of what is left to move; units sold (stores and online, last four weeks) sit
-// next to it so slow movers stand out.
+// "Online"   = the Shopify product is ACTIVE, read live from Shopify. The master's
+//              own status / published flags lag behind (2026-12-03: 118 FW26
+//              products live on Shopify were flagged unpublished, and Alpine
+//              Butternut was DRAFT in the master while ACTIVE in the shop).
+// "Stores"   = linked to a Sitoo product and not archived.
+// Stock is Loom's on-hand, the one place warehouse and stores are whole. Units
+// sold (stores and online, last four weeks) sit next to it so slow movers stand out.
+//
+// Season "NOW" (the default) is everything selling now: each product filed under
+// its selling season (current season, else CONTINUITY, else an older season), so
+// carry-over brands filed under CONTINUITY show up too. Upcoming-only products
+// are left out unless their season is picked; "ALL" includes them too.
+// Vintage one-offs are left out.
 import { prisma } from "@/lib/db";
-import { loomStockFor } from "@/lib/loom/stock";
-import { currentSellingSeason } from "@/lib/master/selling-season";
+import { loomStockAll, loomStockFor, type LoomStock } from "@/lib/loom/stock";
+import { currentSellingSeason, sellingSeasonOf } from "@/lib/master/selling-season";
+import { seasonSortValue } from "@/lib/master/classify";
+import { shopifyGraphQL } from "@/lib/shopify/client";
 import { SALES_DAYS, unitsSold } from "./sales";
+
+export const SELLING_NOW = "NOW";
+export const ALL_SEASONS = "ALL";
 
 export interface StockCandidate {
   colorwayId: string;
@@ -18,11 +30,14 @@ export interface StockCandidate {
   title: string;
   brand: string;
   category: string | null;
+  season: string;
   price: number | null;
   onHand: number;
   warehouse: number;
   stores: number;
   sizes: number;
+  online: boolean;
+  inStores: boolean;
   /** Units sold over the last SALES_DAYS days, all sizes. */
   soldStores: number;
   soldOnline: number;
@@ -37,47 +52,89 @@ export interface StockCandidates {
   salesError: string | null;
 }
 
-export async function stockCandidates(seasonCode?: string): Promise<StockCandidates> {
-  const season = (seasonCode || currentSellingSeason()).toUpperCase();
-  const seasons = (await prisma.season.findMany({ select: { code: true }, orderBy: { sortOrder: "desc" } })).map((s) => s.code);
+/** Live Shopify status per product GID. */
+async function shopifyStatuses(ids: string[]): Promise<Map<string, string>> {
+  const out = new Map<string, string>();
+  const chunks: string[][] = [];
+  for (let i = 0; i < ids.length; i += 250) chunks.push(ids.slice(i, i + 250));
+  for (let i = 0; i < chunks.length; i += 4) {
+    await Promise.all(
+      chunks.slice(i, i + 4).map(async (chunk) => {
+        const r = await shopifyGraphQL<{ nodes: ({ id: string; status: string } | null)[] }>(
+          `query($ids:[ID!]!){ nodes(ids:$ids){ ... on Product { id status } } }`,
+          { ids: chunk }
+        );
+        for (const n of r.nodes) if (n?.id) out.set(n.id, n.status);
+      })
+    );
+  }
+  return out;
+}
 
-  const entries = await prisma.seasonEntry.findMany({
+export async function stockCandidates(seasonCode?: string): Promise<StockCandidates> {
+  const pick = (seasonCode || SELLING_NOW).toUpperCase();
+  const current = currentSellingSeason();
+  const currentVal = seasonSortValue(current)!;
+  const seasons = (await prisma.season.findMany({ select: { code: true }, orderBy: { sortOrder: "desc" } }))
+    .map((s) => s.code)
+    .filter((c) => c !== "STORAGE");
+
+  const spanning = pick === SELLING_NOW || pick === ALL_SEASONS;
+  const colorways = await prisma.colorway.findMany({
     where: {
-      season: { code: season },
-      cancelled: false,
-      colorway: {
-        archived: false,
-        kind: "MERCHANDISE",
-        status: "ACTIVE",
-        publications: { some: { channel: "SHOPIFY", published: true } },
-        variants: { some: { channelRefs: { some: { channel: "SITOO" } } } },
-      },
+      archived: false,
+      kind: "MERCHANDISE",
+      NOT: { brand: { name: "Vintage" } },
+      entries: { some: { cancelled: false, ...(spanning ? {} : { season: { code: pick } }) } },
     },
     select: {
-      colorway: {
-        select: {
-          id: true,
-          colorwaySku: true,
-          name: true,
-          vendor: true,
-          brand: { select: { name: true } },
-          categoryRef: { select: { name: true } },
-          style: { select: { styleName: true } },
-          variants: { select: { variantSku: true } },
-          prices: {
-            where: { currency: "NOK", priceType: "MSRP", season: { code: season } },
-            select: { amount: true },
-            take: 1,
-          },
-        },
+      id: true,
+      colorwaySku: true,
+      name: true,
+      status: true,
+      vendor: true,
+      brand: { select: { name: true } },
+      categoryRef: { select: { name: true } },
+      style: { select: { styleName: true } },
+      entries: { where: { cancelled: false }, select: { season: { select: { code: true } } } },
+      publications: { where: { channel: "SHOPIFY" }, select: { externalId: true } },
+      variants: { select: { variantSku: true, channelRefs: { where: { channel: "SITOO" }, select: { id: true } } } },
+      prices: {
+        where: { currency: "NOK", priceType: "MSRP" },
+        select: { amount: true, season: { select: { code: true } } },
       },
     },
   });
 
-  const cws = entries.map((e) => e.colorway);
+  // The season each product is shown (and priced) under.
+  const filed = colorways
+    .map((c) => {
+      const codes = c.entries.map((e) => e.season.code);
+      const season = spanning ? sellingSeasonOf(codes) : pick;
+      return { c, season };
+    })
+    .filter((x): x is { c: (typeof colorways)[number]; season: string } => {
+      if (!x.season || x.season === "STORAGE") return false;
+      if (pick !== SELLING_NOW) return true;
+      const v = seasonSortValue(x.season);
+      return v == null || v <= currentVal; // CONTINUITY, current or older — not upcoming
+    });
+
+  const gids = filed.map((x) => x.c.publications[0]?.externalId).filter((g): g is string => !!g);
   let salesError: string | null = null;
-  const [stock, sold] = await Promise.all([
-    cws.length ? loomStockFor(season, cws.map((c) => ({ id: c.id, sku: c.colorwaySku }))) : Promise.resolve(new Map()),
+  const loadStock = async (): Promise<Map<string, LoomStock>> => {
+    if (!spanning) return loomStockFor(pick, filed.map(({ c }) => ({ id: c.id, sku: c.colorwaySku })));
+    const all = await loomStockAll();
+    const out = new Map<string, LoomStock>();
+    for (const { c } of filed) {
+      const s = all.get(c.id) ?? all.get(c.colorwaySku.toUpperCase());
+      if (s) out.set(c.id, s);
+    }
+    return out;
+  };
+  const [statuses, stock, sold] = await Promise.all([
+    shopifyStatuses(gids),
+    loadStock(),
     unitsSold().catch((err) => {
       salesError = err instanceof Error ? err.message : String(err);
       return null;
@@ -86,23 +143,33 @@ export async function stockCandidates(seasonCode?: string): Promise<StockCandida
   const sum = (m: Map<string, number> | undefined, skus: string[]) =>
     m ? skus.reduce((n, sku) => n + (m.get(sku.toUpperCase()) ?? 0), 0) : 0;
 
-  const rows: StockCandidate[] = cws.map((c) => {
+  const rows: StockCandidate[] = [];
+  for (const { c, season } of filed) {
+    const gid = c.publications[0]?.externalId;
+    const online = !!gid && statuses.get(gid) === "ACTIVE";
+    const inStores = c.status !== "ARCHIVED" && c.variants.some((v) => v.channelRefs.length > 0);
+    if (!online && !inStores) continue;
     const s = stock.get(c.id);
-    return {
+    const price = c.prices.find((p) => p.season?.code === season) ?? c.prices[0];
+    const skus = c.variants.map((v) => v.variantSku);
+    rows.push({
       colorwayId: c.id,
       colorwaySku: c.colorwaySku,
       title: `${c.style.styleName} ${c.name}`.trim(),
       brand: c.brand?.name ?? c.vendor ?? "",
       category: c.categoryRef?.name ?? null,
-      price: c.prices[0] ? Number(c.prices[0].amount) : null,
+      season,
+      price: price ? Number(price.amount) : null,
       onHand: s?.total ?? 0,
       warehouse: s?.warehouse ?? 0,
       stores: s?.stores ?? 0,
       sizes: c.variants.length,
-      soldStores: sum(sold?.stores, c.variants.map((v) => v.variantSku)),
-      soldOnline: sum(sold?.online, c.variants.map((v) => v.variantSku)),
-    };
-  });
+      online,
+      inStores,
+      soldStores: sum(sold?.stores, skus),
+      soldOnline: sum(sold?.online, skus),
+    });
+  }
   rows.sort((a, b) => b.onHand - a.onHand || a.title.localeCompare(b.title));
-  return { season, seasons, rows, salesDays: SALES_DAYS, salesError };
+  return { season: pick, seasons: [SELLING_NOW, ALL_SEASONS, ...seasons], rows, salesDays: SALES_DAYS, salesError };
 }

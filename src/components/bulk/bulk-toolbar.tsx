@@ -18,6 +18,9 @@ interface BulkToolbarProps {
   onBulkApply: () => void;
   onCopyDown: (fields: MetafieldKey[]) => void;
   onAddTag: (tag: string) => void;
+  onRemoveTag: (tag: string) => void;
+  /** Tags on the selected products, with how many have each. */
+  selectedTags?: { tag: string; count: number }[];
   allTags?: string[];
   columns: ColumnDef[];
 }
@@ -28,6 +31,8 @@ export function BulkToolbar({
   onBulkApply,
   onCopyDown,
   onAddTag,
+  onRemoveTag,
+  selectedTags = [],
   allTags = [],
   columns,
 }: BulkToolbarProps) {
@@ -37,6 +42,8 @@ export function BulkToolbar({
   );
   const [addTagOpen, setAddTagOpen] = useState(false);
   const [tagInput, setTagInput] = useState("");
+  const [removeTagOpen, setRemoveTagOpen] = useState(false);
+  const [removeFilter, setRemoveFilter] = useState("");
 
   if (selectedCount === 0) return null;
 
@@ -136,6 +143,54 @@ export function BulkToolbar({
               ))}
             </div>
           )}
+        </PopoverContent>
+      </Popover>
+      <Popover
+        open={removeTagOpen}
+        onOpenChange={(o) => {
+          setRemoveTagOpen(o);
+          if (!o) setRemoveFilter("");
+        }}
+      >
+        <PopoverTrigger asChild>
+          <Button size="sm" variant="inverse">
+            Remove Tag
+          </Button>
+        </PopoverTrigger>
+        <PopoverContent align="start" className="w-64 p-3 space-y-2">
+          <div>
+            <p className="text-body">Remove a tag</p>
+            <p className="text-fine text-muted-foreground">
+              From every selected product that has it.
+            </p>
+          </div>
+          <Input
+            autoFocus
+            value={removeFilter}
+            onChange={(e) => setRemoveFilter(e.target.value)}
+            placeholder="Filter tags..."
+            className="h-7 text-fine"
+          />
+          <div className="border text-fine divide-y max-h-48 overflow-auto">
+            {selectedTags
+              .filter((t) => t.tag.toLowerCase().includes(removeFilter.trim().toLowerCase()))
+              .map((t) => (
+                <button
+                  key={t.tag}
+                  type="button"
+                  className="flex w-full justify-between gap-2 px-2 py-1 text-left hover:bg-muted"
+                  onClick={() => {
+                    onRemoveTag(t.tag);
+                    setRemoveFilter("");
+                    setRemoveTagOpen(false);
+                  }}
+                >
+                  <span className="truncate">{t.tag}</span>
+                  <span className="tabular-nums text-muted-foreground">{t.count}</span>
+                </button>
+              ))}
+            {!selectedTags.length && <p className="px-2 py-1 text-muted-foreground">No tags on the selection.</p>}
+          </div>
         </PopoverContent>
       </Popover>
       <Popover open={copyDownOpen} onOpenChange={setCopyDownOpen}>

@@ -86,12 +86,49 @@ export async function loomStockFor(
     if (row) out.set(c.id, summarise(row));
     else missing.push(c);
   }
-  await Promise.all(
-    missing.map(async (c) => {
-      const page = await loomGet<LoomProductsPage>("products", { sku: c.sku });
-      const row = page.rows.find((r) => r.colorway_sku.toUpperCase() === c.sku.toUpperCase());
-      if (row) out.set(c.id, summarise(row));
-    })
-  );
+  // A few at a time: Loom resets the connection when hundreds land at once.
+  for (let i = 0; i < missing.length; i += 8) {
+    await Promise.all(
+      missing.slice(i, i + 8).map(async (c) => {
+        const page = await loomGet<LoomProductsPage>("products", { sku: c.sku });
+        const row = page.rows.find((r) => r.colorway_sku.toUpperCase() === c.sku.toUpperCase());
+        if (row) out.set(c.id, summarise(row));
+      })
+    );
+  }
   return out;
+}
+
+// The whole catalogue, for views that span seasons. Loom files nothing under
+// CONTINUITY, so a by-season read misses every carry-over product; one pass over
+// all ~6,000 products (about 30 s) is cheaper than thousands of SKU lookups.
+// Kept 10 minutes per instance; concurrent callers share one read.
+const ALL_TTL_MS = 10 * 60 * 1000;
+let allCache: { at: number; data: Promise<Map<string, LoomStock>> } | null = null;
+
+/** Stock for every Loom product, keyed by colorway id AND upper-case colorway SKU. */
+export function loomStockAll(): Promise<Map<string, LoomStock>> {
+  if (allCache && Date.now() - allCache.at < ALL_TTL_MS) return allCache.data;
+  const data = (async () => {
+    const out = new Map<string, LoomStock>();
+    let cursor: string | null = null;
+    do {
+      const page: LoomProductsPage = await loomGet<LoomProductsPage>("products", {
+        limit: "200",
+        ...(cursor ? { cursor } : {}),
+      });
+      for (const r of page.rows) {
+        const s = summarise(r);
+        out.set(r.colorway_id, s);
+        out.set(r.colorway_sku.toUpperCase(), s);
+      }
+      cursor = page.nextCursor;
+    } while (cursor);
+    return out;
+  })();
+  allCache = { at: Date.now(), data };
+  data.catch(() => {
+    if (allCache?.data === data) allCache = null;
+  });
+  return data;
 }

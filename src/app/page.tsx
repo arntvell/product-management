@@ -253,6 +253,23 @@ export default function ProductsPage() {
     // so the user can retry just those.
     if (propResult.succeededIds.length > 0) {
       const saved = new Set(propResult.succeededIds);
+      // Show what was saved straight away. The list only reloads a few
+      // seconds later and takes ~35 s for the whole store, and until then the
+      // rows showed their OLD tags/status/vendor — so a saved bulk tag looked
+      // as though it had not saved.
+      const savedProps = new Map([...dirtyProductProps].filter(([id]) => saved.has(id)));
+      queryClient.setQueryData<Product[]>(["products"], (old) =>
+        old?.map((p) => {
+          const d = savedProps.get(p.id);
+          if (!d) return p;
+          return {
+            ...p,
+            ...(d.tags !== undefined ? { tags: d.tags } : {}),
+            ...(d.status !== undefined ? { status: d.status as Product["status"] } : {}),
+            ...(d.vendor !== undefined ? { vendor: d.vendor } : {}),
+          };
+        })
+      );
       setDirtyProductProps((prev) => {
         const next = new Map(prev);
         for (const id of saved) next.delete(id);
