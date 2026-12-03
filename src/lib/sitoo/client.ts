@@ -747,3 +747,36 @@ export async function updateVoucher(
 ): Promise<void> {
   await call(`/vouchers/${voucherId}`, { method: "PUT", body: JSON.stringify(patch) }, target);
 }
+
+// ---------------------------------------------------------------------------
+// Orders (read-only) — what the tills sold, for picking flash-sale products
+// ---------------------------------------------------------------------------
+
+export interface SitooOrderLine {
+  sku: string;
+  quantity: number;
+}
+
+/**
+ * Every order line since a unix time (seconds), in pages of 1,000 orders.
+ * About 2,800 orders in four weeks of November 2026, so three requests.
+ * Returns are negative quantities, so a sum is net.
+ */
+export async function listOrderLinesSince(fromUnix: number, target?: SitooTarget): Promise<SitooOrderLine[]> {
+  const out: SitooOrderLine[] = [];
+  for (let start = 0; ; start += 1000) {
+    const page = await call<{ items: { orderitems?: { sku?: string; quantity?: number }[] }[] }>(
+      `/orders.json?orderdatefrom=${Math.floor(fromUnix)}&start=${start}&num=1000&fields=orderid,orderitems`,
+      undefined,
+      target
+    );
+    const items = page.items ?? [];
+    for (const o of items) {
+      for (const l of o.orderitems ?? []) {
+        if (l.sku && l.quantity) out.push({ sku: l.sku, quantity: l.quantity });
+      }
+    }
+    if (items.length < 1000) break;
+  }
+  return out;
+}
