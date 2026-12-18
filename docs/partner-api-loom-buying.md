@@ -222,6 +222,33 @@ Branch `partner-size-systems`. For the Buying planner to show a colourway's size
   - a system that more than one brand defaults to, unless `confirm_shared: true`. The error says it is shared and names the brands.
 - **400.** No `ops`, an op with the wrong shape, or an unknown op name.
 
+### `POST /size-systems` (scope `size-systems:write`, new 2026-12-17)
+For an agent buying a new brand: create the brand's size system without leaving Loom.
+```jsonc
+{ "dry_run": true, "loom_key": "…?", "name": "US Shoes", "kind": "ONE_D",   // ONE_D | TWO_D | ONE_SIZE
+  "note": "…?", "sizes": ["8", "8.5", { "label": "9" }, { "dim1": "30", "dim2": "32" }],
+  "brand": "Keen" }                                                          // or { loom_brand_id, name }; optional
+→ { "ok": true, "system": { …as in GET… }, "brand": { "name": "Keen", "default_set": true }, "warnings": [] }
+```
+- **Additive only.** A new system no brand points at cannot hurt an existing variant. Tokens are derived (`sizeSkuToken`) and a token in the request is a 400. A TWO_D size without a label is labelled `W30/L32`.
+- **Refused** with a 200, `ok: false` and an `error`:
+  - a name Origio already has, case ignored (the answer carries `existing: {id, name}` to use instead);
+  - a size listed twice (`7,5` = `7.5`), or two sizes that would share a token;
+  - a TWO_D size without dim2, or a ONE_D size with one;
+  - `brand` naming a brand that already has a default system, an unknown brand, or a Livid brand.
+- **`brand`.** Makes the new system the brand's default, only when it has none. That is checked before anything is written, and again in the same transaction. A warning lists the sizes the brand's variants hold that the system lacks.
+
+### `POST /size-systems/{id}/default-for-brand` (scope `size-systems:write`, new 2026-12-17)
+```jsonc
+{ "dry_run": true, "loom_key": "…?", "brand": "Keen" }
+→ { "ok": true, "system": { "id": "…", "name": "EU Shoes" }, "brand": { "name": "Keen", "default_set": true }, "warnings": [] }
+```
+- For a brand with **no** default system, such as one Loom just created at plan lock. A brand that already defaults to this system is `noop: true`.
+- **Moving a brand off its default stays in Origio** (200, `ok: false`). The default decides which sizes `colorway-sizes` accepts for every one of the brand's colourways.
+- Warnings list the sizes the brand's variants hold that the system lacks, and the other brands that already default to the system.
+
+Neither call needs a migration or a new scope: the `loom` token's `size-systems:write` covers both. Tests: `src/lib/partner/size-system-create.test.ts` (in-memory store).
+
 ### `colorway-sizes`: `allowed_sizes`
 A size the colourway's size system lacks is still refused. The refusal now also carries `allowed_sizes`: the labels it does take, in display order, from all of its candidate systems.
 
