@@ -1380,3 +1380,175 @@ model FlashSaleVariant {
   @@index([productId])
   @@index([sku])
 }
+
+// ---------------------------------------------------------------------------
+// End-of-season sales
+// ---------------------------------------------------------------------------
+
+/// An end-of-season sale: a set-list of products, each with its own discount
+/// per round, pushed online (price + compareAtPrice) and to the stores (one
+/// Sitoo price list + one PricelistActivate voucher for the whole sale).
+///
+/// Rounds CARRY FORWARD: a product's discount in round N is the latest one set
+/// at or before N, so a round only lists what changes. 0 = full price. A round
+/// change reprices in place; full prices come back only when the sale ends.
+/// The discount is always off the product's FULL price in each channel
+/// (Shopify's own, the till's Standard), never off a price already reduced.
+model EosSale {
+  id       String       @id @default(cuid())
+  name     String
+  /// When full prices come back. Required before the first round is scheduled.
+  endsAt   DateTime?
+  rounding Int          @default(10)
+  /// "SHOPIFY" | "SITOO"
+  channels String[]
+  /// Tags added online while a product is discounted, removed at the end.
+  tagsAdd  String[]
+  state    EosSaleState @default(DRAFT)
+  /// Price elasticity for the weeks-to-sell-out estimate: sales scale by
+  /// ((1 − new %) / (1 − current %))^−elasticity. 2 ≈ 25% off sells 1.8×.
+  elasticity Decimal    @default(2) @db.Decimal(4, 2)
+  /// The sales window (days) behind sold, sell-through and weeks to sell out.
+  salesDays  Int        @default(90)
+
+  /// Sitoo objects this sale created (one of each for the whole sale).
+  sitooPricelistId Int?
+  sitooVoucherId   Int?
+  sitooTag         String?
+  sitooResult      String?
+
+  /// Set by "Push changes" (or a round starting): the next run syncs prices.
+  syncRequested Boolean   @default(false)
+  claimedUntil  DateTime?
+  endedAt       DateTime?
+  lastResult    String?
+  /// When the candidate list was last refreshed from stock and tags.
+  candidatesAt  DateTime?
+  createdBy     String?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  rounds EosRound[]
+  items  EosItem[]
+
+  @@index([state])
+}
+
+enum EosSaleState {
+  DRAFT // being planned; nothing pushed
+  ACTIVE // at least one round scheduled; the cron starts rounds and syncs
+  ENDING // restoring full prices (may take several runs)
+  ENDED
+  CANCELLED
+}
+
+model EosRound {
+  id        String         @id @default(cuid())
+  saleId    String
+  sale      EosSale        @relation(fields: [saleId], references: [id], onDelete: Cascade)
+  /// 1, 2, 3 … — order of the rounds; no limit.
+  number    Int
+  name      String?
+  startsAt  DateTime?
+  state     EosRoundState  @default(DRAFT)
+  startedAt DateTime?
+  createdAt DateTime       @default(now())
+
+  discounts EosDiscount[]
+
+  @@unique([saleId, number])
+}
+
+enum EosRoundState {
+  DRAFT // not scheduled
+  SCHEDULED // will go live at startsAt
+  LIVE // the round whose prices are in the shops now
+  DONE // superseded by a later round, or the sale ended
+}
+
+/// One product (colourway) on the set-list.
+model EosItem {
+  id               String   @id @default(cuid())
+  saleId           String
+  sale             EosSale  @relation(fields: [saleId], references: [id], onDelete: Cascade)
+  colorwayId       String
+  colorwaySku      String
+  title            String
+  brand            String
+  season           String?
+  category         String?
+  /// "Men" | "Women" | "Unisex" (style gender, else MEN/WOMEN tags). Livid is grouped by it.
+  gender           String?
+  /// The online discount at the last refresh (compare-at vs price), for the sell-out estimate.
+  currentPercent   Int      @default(0)
+  imageRef         String?
+  /// Shown full price: the till's (Sitoo Standard), else Origio MSRP. Each channel
+  /// discounts off its own full price at push time.
+  fullPrice        Decimal? @db.Decimal(14, 2)
+  shopifyProductId String?
+  /// "stores" (store stock now) | "sale-tag" (carries a SALE tag) | "manual"
+  reason           String
+  storeStock       Int      @default(0)
+  warehouseStock   Int      @default(0)
+  soldStores       Int      @default(0)
+  soldOnline       Int      @default(0)
+  /// Taken off the list by hand; never pushed. A refresh leaves it off.
+  excluded         Boolean  @default(false)
+  /// No longer eligible at the last refresh (stock gone). Kept, so its edits are not lost.
+  stale            Boolean  @default(false)
+
+  /// What is in the shops now: the percent last pushed, and how it went.
+  appliedPercent   Int?
+  /// null (never pushed) | APPLIED | SKIPPED | FAILED | KEPT | RESTORED | RESTORE_FAILED
+  pushState        String?
+  pushNote         String?
+  tagsAdded        String[]
+  pushedAt         DateTime?
+
+  discounts EosDiscount[]
+  variants  EosVariant[]
+
+  @@unique([saleId, colorwayId])
+  @@index([saleId, brand])
+}
+
+/// A discount set for one product from one round on (carried forward).
+model EosDiscount {
+  id         String   @id @default(cuid())
+  itemId     String
+  item       EosItem  @relation(fields: [itemId], references: [id], onDelete: Cascade)
+  roundId    String
+  round      EosRound @relation(fields: [roundId], references: [id], onDelete: Cascade)
+  /// 0–90. 0 = back to full price from this round.
+  percentOff Int
+  updatedBy  String?
+  updatedAt  DateTime @updatedAt
+
+  @@unique([itemId, roundId])
+  @@index([roundId])
+}
+
+/// One size of a product, with what the sale recorded and set.
+model EosVariant {
+  id               String   @id @default(cuid())
+  itemId           String
+  item             EosItem  @relation(fields: [itemId], references: [id], onDelete: Cascade)
+  sku              String
+  shopifyVariantId String?
+  /// Shopify before the sale first touched it — what the end puts back.
+  origPrice        Decimal? @db.Decimal(14, 2)
+  origCompareAt    Decimal? @db.Decimal(14, 2)
+  /// The price this sale last set online, CONFIRMED by Shopify (null = not marked down online).
+  salePrice        Decimal? @db.Decimal(14, 2)
+  /// A write in flight: recorded before the mutation, cleared once Shopify
+  /// answers. A run that dies in between finds it and compares with live:
+  /// live == pendingPrice means it landed. `pendingRestore` = that write was
+  /// putting the original back (so landing means salePrice → null).
+  pendingPrice     Decimal? @db.Decimal(14, 2)
+  pendingRestore   Boolean  @default(false)
+  /// The price in the sale's Sitoo list (null = not in the list).
+  sitooSalePrice   Decimal? @db.Decimal(14, 2)
+
+  @@unique([itemId, sku])
+  @@index([sku])
+}

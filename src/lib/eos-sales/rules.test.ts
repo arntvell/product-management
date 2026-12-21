@@ -1,0 +1,182 @@
+// Run: ORIGO_POSTGRES_PRISMA_URL=postgresql://nobody@127.0.0.1:1/none npx tsx --test src/lib/eos-sales/rules.test.ts
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { effectivePercent, eosSalePrice } from "./discounts";
+import { isSaleTag, isVintageBrand } from "./eligible";
+
+const rounds = [{ id: "r1", number: 1 }, { id: "r2", number: 2 }, { id: "r3", number: 3 }];
+
+test("a discount carries forward until a later round changes it", () => {
+  const d = { r1: 30 };
+  assert.equal(effectivePercent(rounds, d, 1), 30);
+  assert.equal(effectivePercent(rounds, d, 3), 30);
+  assert.equal(effectivePercent(rounds, { r1: 30, r3: 50 }, 2), 30);
+  assert.equal(effectivePercent(rounds, { r1: 30, r3: 50 }, 3), 50);
+});
+
+test("0 takes a product back to full price from that round; never set is null", () => {
+  assert.equal(effectivePercent(rounds, { r1: 30, r2: 0 }, 3), 0);
+  assert.equal(effectivePercent(rounds, {}, 3), null);
+  assert.equal(effectivePercent(rounds, { r2: 40 }, 1), null);
+});
+
+test("sale price is off the full price, rounded to the step", () => {
+  assert.equal(eosSalePrice(1299, 30, 10), 910);
+  assert.equal(eosSalePrice(2300, 50, 10), 1150);
+  assert.equal(eosSalePrice(999, 0, 10), 999);
+  assert.equal(eosSalePrice(1049, 25, 1), 787);
+});
+
+test("sale tags: every SALE spelling, not presale", () => {
+  for (const t of ["SALE", "Sale", "SALE_SS26", "SALE_FW25", "FW22SALE_F", "SALESS23_M", "SALE_FOOTWEAR"]) assert.ok(isSaleTag(t), t);
+  for (const t of ["presale-ss26", "PRESALE", "Allseasons", "CORE"]) assert.ok(!isSaleTag(t), t);
+});
+
+test("both vintage brands are excluded", () => {
+  assert.ok(isVintageBrand("Vintage"));
+  assert.ok(isVintageBrand("VINTAGE PACK"));
+  assert.ok(!isVintageBrand("Livid"));
+});
+
+test("display season: entries first, then season tags, then sale-tag seasons", async () => {
+  const { displaySeason } = await import("./eligible");
+  assert.equal(displaySeason(["CONTINUITY", "FW26"], ["SS25"]), "FW26");
+  assert.equal(displaySeason(["CONTINUITY"], ["SALE", "SALE_SS26", "SS26"]), "SS26");
+  assert.equal(displaySeason(["CONTINUITY"], ["FW25", "SALE_FW25"]), "FW25");
+  assert.equal(displaySeason(["CONTINUITY"], ["Allseasons_M", "SALE_FW24", "SALE_SS26"]), "SS26");
+  assert.equal(displaySeason(["CONTINUITY"], ["FW22SALE_F"]), "FW22");
+  assert.equal(displaySeason(["CONTINUITY"], []), null);
+});
+
+// ---- one size, online ------------------------------------------------------
+import { planVariant } from "./discounts";
+const fresh = { origPrice: null, origCompareAt: null, salePrice: null };
+
+test("first touch: records Shopify's price, writes the sale price off the full price", () => {
+  const p = planVariant(fresh, { price: 1300, compareAtPrice: null }, 30, 1300, 10);
+  assert.deepEqual(p, { kind: "set", price: 910, compareAtPrice: 1300, record: { origPrice: 1300, origCompareAt: null, salePrice: 910 }, note: undefined });
+});
+
+test("first touch on an already-reduced product: base is the full price, original kept; never raised", () => {
+  const p = planVariant(fresh, { price: 900, compareAtPrice: 1300 }, 50, 1300, 10);
+  assert.equal(p.kind, "set");
+  if (p.kind === "set") {
+    assert.equal(p.price, 650);
+    assert.equal(p.compareAtPrice, 1300);
+    assert.deepEqual(p.record, { origPrice: 900, origCompareAt: 1300, salePrice: 650 });
+  }
+  // A shallower round never raises it: left at its lower price, with a note.
+  const up = planVariant(fresh, { price: 650, compareAtPrice: 1300 }, 30, 1300, 10);
+  assert.ok(up.kind === "none" && /already at 650/.test(up.note ?? ""));
+});
+
+test("round change: reprices in place from the recorded original, never back to full in between", () => {
+  const rec = { origPrice: 1300, origCompareAt: null, salePrice: 910 };
+  const p = planVariant(rec, { price: 910, compareAtPrice: 1300 }, 50, 1300, 10);
+  assert.ok(p.kind === "set" && p.price === 650 && p.record.origPrice === 1300 && p.record.salePrice === 650);
+  assert.deepEqual(planVariant(rec, { price: 910, compareAtPrice: 1300 }, 30, 1300, 10), { kind: "none" });
+});
+
+test("back to 0: restores exactly what was there before the sale", () => {
+  const rec = { origPrice: 900, origCompareAt: 1300, salePrice: 650 };
+  const p = planVariant(rec, { price: 650, compareAtPrice: 1300 }, 0, 1300, 10);
+  assert.deepEqual(p, { kind: "set", price: 900, compareAtPrice: 1300, record: { origPrice: 900, origCompareAt: 1300, salePrice: null } });
+  assert.deepEqual(planVariant(fresh, { price: 1300, compareAtPrice: null }, 0, 1300, 10), { kind: "none" });
+});
+
+test("repriced by hand during the sale: left alone, and let go of at the end", () => {
+  const rec = { origPrice: 1300, origCompareAt: null, salePrice: 910 };
+  assert.deepEqual(planVariant(rec, { price: 799, compareAtPrice: 1300 }, 50, 1300, 10), { kind: "kept", release: false });
+  assert.deepEqual(planVariant(rec, { price: 799, compareAtPrice: 1300 }, 0, 1300, 10), { kind: "kept", release: true });
+});
+
+test("retry after a crash between recording and writing: starts over, original intact", () => {
+  // Recorded 910 as ours, but Shopify never took it: still the original.
+  const rec = { origPrice: 1300, origCompareAt: null, salePrice: 910 };
+  const p = planVariant(rec, { price: 1300, compareAtPrice: null }, 30, 1300, 10);
+  assert.ok(p.kind === "set" && p.price === 910 && p.record.origPrice === 1300);
+  // …and the write DID land: same price, nothing to do; the record still holds 1300.
+  assert.deepEqual(planVariant(rec, { price: 910, compareAtPrice: 1300 }, 30, 1300, 10), { kind: "none" });
+});
+
+// ---- a write that may not have landed ---------------------------------------
+import { resolvePending } from "./discounts";
+
+test("crash mid round change: landed → the new price is ours; not landed → the old one still is", () => {
+  const rec = { origPrice: 1300, origCompareAt: null, salePrice: 910, pendingPrice: 650, pendingRestore: false };
+  const landed = resolvePending(rec, 650);
+  assert.equal(landed.salePrice, 650);
+  assert.deepEqual(planVariant(landed, { price: 650, compareAtPrice: 1300 }, 50, null, 10), { kind: "none" });
+  const notLanded = resolvePending(rec, 910);
+  assert.equal(notLanded.salePrice, 910);
+  const retry = planVariant(notLanded, { price: 910, compareAtPrice: 1300 }, 50, null, 10);
+  assert.ok(retry.kind === "set" && retry.price === 650 && retry.record.origPrice === 1300);
+});
+
+test("crash mid restore: landed → released; not landed → still ours and restored again", () => {
+  const rec = { origPrice: 1300, origCompareAt: null, salePrice: 910, pendingPrice: 1300, pendingRestore: true };
+  const landed = resolvePending(rec, 1300);
+  assert.equal(landed.salePrice, null);
+  assert.deepEqual(planVariant(landed, { price: 1300, compareAtPrice: null }, 0, null, 10), { kind: "none" });
+  const notLanded = resolvePending(rec, 910);
+  assert.equal(notLanded.salePrice, 910);
+  const retry = planVariant(notLanded, { price: 910, compareAtPrice: 1300 }, 0, null, 10);
+  assert.ok(retry.kind === "set" && retry.price === 1300 && retry.compareAtPrice === null && retry.record.salePrice === null);
+});
+
+test("crash on first touch: landed → ours with the original kept; not landed → fresh", () => {
+  const rec = { origPrice: 1300, origCompareAt: null, salePrice: null, pendingPrice: 910, pendingRestore: false };
+  const landed = resolvePending(rec, 910);
+  assert.equal(landed.salePrice, 910);
+  const end = planVariant(landed, { price: 910, compareAtPrice: 1300 }, 0, null, 10);
+  assert.ok(end.kind === "set" && end.price === 1300);
+  assert.equal(resolvePending(rec, 1300).salePrice, null);
+});
+
+test("titles do not repeat the style", async () => {
+  const { productTitle } = await import("./eligible");
+  assert.equal(productTitle("Championship Ring", "Championship Ring"), "Championship Ring");
+  assert.equal(productTitle("Kai", "Japan Black"), "Kai Japan Black");
+  assert.equal(productTitle("Kai", "Kai Japan Black"), "Kai Japan Black");
+});
+
+// ---- sell-out ---------------------------------------------------------------
+import { sellThrough, weeklyRateAt, weeksToSellOut } from "./discounts";
+
+test("sell-through over the window", () => {
+  assert.equal(sellThrough(10, 30), 0.25);
+  assert.equal(sellThrough(0, 0), null);
+});
+
+test("weeks to sell out move with the discount", () => {
+  // 8 sold in 28 days = 2 a week at full price; 20 on hand = 10 weeks.
+  assert.equal(weeksToSellOut(20, weeklyRateAt(8, 0, 0, 2)), 10);
+  // 25% off with elasticity 2: 2 / 0.75² = 3.56 a week → 5.6 weeks.
+  assert.ok(Math.abs(weeksToSellOut(20, weeklyRateAt(8, 0, 25, 2)) - 5.625) < 1e-9);
+  // 50% off: 4× → 2.5 weeks.
+  assert.ok(Math.abs(weeksToSellOut(20, weeklyRateAt(8, 0, 50, 2)) - 2.5) < 1e-9);
+  // Already at 30% off when those sales happened: 30% again changes nothing.
+  assert.equal(weeksToSellOut(20, weeklyRateAt(8, 30, 30, 2)), 10);
+});
+
+test("no sales is 'never', no stock is 'sold out'", () => {
+  assert.equal(weeksToSellOut(5, weeklyRateAt(0, 0, 50, 2)), Infinity);
+  assert.equal(weeksToSellOut(0, weeklyRateAt(3, 0, 0, 2)), 0);
+});
+
+test("gender: style first, unisex flag, then MEN/WOMEN tags", async () => {
+  const { genderOf } = await import("./eligible");
+  assert.equal(genderOf("men", false, []), "Men");
+  assert.equal(genderOf("women", true, []), "Unisex");
+  assert.equal(genderOf(null, false, ["MEN", "MEN_Shirt", "WOMEN", "WOMEN_Shirt"]), "Unisex");
+  assert.equal(genderOf(null, false, ["WOMEN_Scarf"]), "Women");
+  assert.equal(genderOf(null, false, ["CORE"]), null);
+});
+
+test("the sales window sets the weekly pace", () => {
+  // 90 sold over 90 days = 7 a week; 70 on hand = 10 weeks.
+  assert.ok(Math.abs(weeklyRateAt(90, 0, 0, 2, 90) - 7) < 1e-9);
+  assert.ok(Math.abs(weeksToSellOut(70, weeklyRateAt(90, 0, 0, 2, 90)) - 10) < 1e-9);
+  // Same 90 sold over 30 days is three times the pace.
+  assert.ok(Math.abs(weeklyRateAt(90, 0, 0, 2, 30) - 21) < 1e-9);
+});

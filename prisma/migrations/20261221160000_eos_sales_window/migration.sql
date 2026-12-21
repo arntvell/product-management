@@ -1,0 +1,3 @@
+-- AlterTable
+ALTER TABLE "EosSale" ADD COLUMN     "salesDays" INTEGER NOT NULL DEFAULT 90;
+

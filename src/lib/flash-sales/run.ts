@@ -27,6 +27,7 @@ import {
   updatePricelist,
   updateVoucher,
 } from "@/lib/sitoo/client";
+import { skusInLiveEos } from "@/lib/eos-sales/run";
 import { fetchProducts, normalizeSelection, planFlashSale, salePriceOf, selectionIsEmpty, sitooStandardPrices } from "./select";
 
 const CLAIM_MS = 290_000;
@@ -474,9 +475,18 @@ export async function runDue(budgetMs = 250_000): Promise<{ id: string; name: st
   return out;
 }
 
-/** SKUs a live flash sale has marked down online — pushes leave their price alone. */
+/**
+ * SKUs a live flash sale OR end-of-season sale has marked down online — pushes
+ * leave their price alone. The name predates the end-of-season sale; both
+ * callers (push-shopify, shopify-update) need the same answer for either.
+ */
 export async function skusInLiveFlashSale(skus: string[]): Promise<Set<string>> {
   if (!skus.length) return new Set();
+  const [flash, eos] = await Promise.all([skusInFlashOnly(skus), skusInLiveEos(skus)]);
+  return new Set([...flash, ...eos]);
+}
+
+export async function skusInFlashOnly(skus: string[]): Promise<Set<string>> {
   const rows = await prisma.flashSaleVariant.findMany({
     where: {
       sku: { in: skus, mode: "insensitive" },

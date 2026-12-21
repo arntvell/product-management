@@ -19,6 +19,10 @@
     {
       "path": "/api/cron/flash-sales",
       "schedule": "*/5 * * * *"
+    },
+    {
+      "path": "/api/cron/eos-sales",
+      "schedule": "2-59/5 * * * *"
     }
   ]
 }

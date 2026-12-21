@@ -28,6 +28,7 @@ import {
   Tag,
   User,
   Wrench,
+  Tags,
 } from "lucide-react";
 
 // Every destination the old horizontal header and the catalogue nav could
@@ -68,6 +69,7 @@ export const NAV_SECTIONS: NavSection[] = [
       { href: "/catalog/vintage", label: "Vintage drops", icon: CalendarRange },
       { href: "/catalog/vintage/brands", label: "Vintage brands", icon: BadgeCheck },
       { href: "/catalog/flash-sales", label: "Flash sales", icon: Percent },
+      { href: "/catalog/eos-sales", label: "End-of-season sales", icon: Tags },
       { href: "/catalog/flats", label: "Flats", icon: Camera },
       { href: "/catalog/media", label: "Media", icon: Images },
       // The catalogue is two jobs, so it is two destinations.

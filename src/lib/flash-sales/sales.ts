@@ -19,20 +19,25 @@ export interface SoldBySku {
   since: string;
 }
 
-let cache: { at: number; value: Promise<SoldBySku> } | null = null;
+const cache = new Map<number, { at: number; value: Promise<SoldBySku> }>();
 
-export function unitsSold(): Promise<SoldBySku> {
-  if (cache && Date.now() - cache.at < TTL_MS) return cache.value;
-  const value = load().catch((err) => {
-    cache = null;
+/**
+ * Units sold per SKU over the last `days` (default SALES_DAYS), cached per
+ * window. 90 days is ~1,300 Shopify orders (~25 s) and ~13,000 till lines (~5 s).
+ */
+export function unitsSold(days: number = SALES_DAYS): Promise<SoldBySku> {
+  const hit = cache.get(days);
+  if (hit && Date.now() - hit.at < TTL_MS) return hit.value;
+  const value = load(days).catch((err) => {
+    cache.delete(days);
     throw err;
   });
-  cache = { at: Date.now(), value };
+  cache.set(days, { at: Date.now(), value });
   return value;
 }
 
-async function load(): Promise<SoldBySku> {
-  const from = new Date(Date.now() - SALES_DAYS * 86_400_000);
+async function load(days: number): Promise<SoldBySku> {
+  const from = new Date(Date.now() - days * 86_400_000);
   const [stores, online] = await Promise.all([storeSales(from), onlineSales(from)]);
   return { stores, online, since: from.toISOString() };
 }
@@ -69,7 +74,7 @@ async function onlineSales(from: Date): Promise<Map<string, number>> {
   const m = new Map<string, number>();
   const q = `created_at:>=${from.toISOString().slice(0, 10)} -status:cancelled`;
   let after: string | null = null;
-  for (let i = 0; i < 400; i++) {
+  for (let i = 0; i < 1000; i++) {
     const page: OrdersPage = await shopifyGraphQL<OrdersPage>(ORDERS_QUERY, { q, after });
     for (const o of page.orders.nodes) {
       for (const l of o.lineItems.nodes) if (l.sku && l.currentQuantity) add(m, l.sku, l.currentQuantity);
