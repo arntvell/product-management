@@ -45,6 +45,7 @@ const SHOW = [
   ["none", "No discount (in the round)"],
   ["changed", "Set in this round"],
   ["issues", "Push problems"],
+  ["pool", "Warehouse only — not added"],
   ["excluded", "Taken off"],
   ["stale", "No longer eligible"],
 ] as const;
@@ -133,7 +134,9 @@ export function EosSetList({ id }: { id: string }) {
   const filtered = useMemo(() => {
     const needle = q.trim().toLowerCase();
     return (data?.items ?? []).filter((it) => {
-      if (show === "excluded") { if (!it.excluded) return false; }
+      const pool = it.reason === "warehouse" && it.excluded;
+      if (show === "pool") { if (!pool) return false; }
+      else if (show === "excluded") { if (!it.excluded || pool) return false; }
       else if (show === "stale") { if (!it.stale) return false; }
       else if (it.excluded) return false;
       if (seasons.length && !seasons.includes(it.season ?? "")) return false;
@@ -279,6 +282,8 @@ export function EosSetList({ id }: { id: string }) {
   const counts = {
     total: data.items.filter((i) => !i.excluded).length,
     discounted: data.items.filter((i) => !i.excluded && (pctIn(i, round) ?? 0) > 0).length,
+    /** Warehouse-only products offered but not added. */
+    pool: data.items.filter((i) => i.reason === "warehouse" && i.excluded).length,
   };
 
   return (
@@ -320,7 +325,16 @@ export function EosSetList({ id }: { id: string }) {
             return `Shown: ${k.onHand.toLocaleString("nb-NO")} units, sell-through ${fmtPct(k.st)} (${days} days) · weeks to sell out ${fmtWeeks(k.now)} now → ${fmtWeeks(k.atRound)} at ${round?.name ?? "the round"}'s discounts` +
               (weeksLeft != null ? ` · ${weeksLeft.toFixed(1)} weeks left in the sale` : "") + ` · elasticity ${elasticity}`;
           })()}
-          actions={editable && <AddBySku saleId={id} onDone={reload} />}>
+          actions={
+            <div className="flex items-center gap-2">
+              {counts.pool > 0 && show !== "pool" && (
+                <Button variant="ghost" size="sm" onClick={() => setShow("pool")} title="Products with stock only in the warehouse and no SALE tag. Not on the sale until someone adds them.">
+                  {counts.pool} warehouse-only to review
+                </Button>
+              )}
+              {editable && <AddBySku saleId={id} onDone={reload} />}
+            </div>
+          }>
           <div className="flex flex-wrap items-end gap-3 border-b border-line px-5 py-3">
             <Input className="w-56" placeholder="Search name, SKU, vendor" value={q} onChange={(e) => setQ(e.target.value)} />
             <MultiSelect className="w-36" placeholder="Season" options={options.seasons} selected={seasons} onChange={setSeasons} />
@@ -348,7 +362,7 @@ export function EosSetList({ id }: { id: string }) {
             <BulkBar count={selected.size} onClear={() => setSelected(new Set())}>
               <BulkDiscount label={round?.name ?? "round"} disabled={!round || round.state === "DONE"} onApply={(p) => round && setDiscount(round.id, [...selected], p)} />
               <Button variant="inverse" size="sm" onClick={() => setExcluded([...selected], true)}>Take off sale</Button>
-              <Button variant="inverse" size="sm" onClick={() => setExcluded([...selected], false)}>Put back</Button>
+              <Button variant="inverse" size="sm" onClick={() => setExcluded([...selected], false)}>{show === "pool" ? "Add to sale" : "Put back"}</Button>
             </BulkBar>
           )}
 
@@ -460,7 +474,7 @@ export function EosSetList({ id }: { id: string }) {
                           <div className="truncate text-ink underline-offset-2 hover:underline" title={it.title}>{it.title}</div>
                           <div className="truncate text-meta uppercase tabular-nums text-muted-foreground">
                             {it.sku}
-                            {it.reason !== "stores" && <span className="ml-2 normal-case">· {it.reason === "sale-tag" ? "SALE tag" : "added by hand"}</span>}
+                            {it.reason !== "stores" && <span className="ml-2 normal-case">· {it.reason === "sale-tag" ? "SALE tag" : it.reason === "warehouse" ? (it.excluded ? "warehouse only — not added" : "warehouse only") : "added by hand"}</span>}
                             {it.stale && <span className="ml-2 normal-case">· no longer eligible</span>}
                             {!it.online && <span className="ml-2 normal-case">· stores only</span>}
                           </div>

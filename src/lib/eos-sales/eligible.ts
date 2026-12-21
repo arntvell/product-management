@@ -2,6 +2,8 @@
 // shows about each one.
 //
 // IN when either:
+//   (and OFFERED, not added: "warehouse" — stock only in the warehouse, no SALE
+//   tag, not next season's. People add these one by one from the set-list.)
 //   - "stores"    Loom shows at least one unit on hand in a store (Sitoo source).
 //                 Warehouse-only stock does not count.
 //   - "sale-tag"  the product carries a sale tag (SALE, SALE_SS26, FW22SALE_F, Sale…
@@ -28,7 +30,8 @@ import { shopifyGraphQL } from "@/lib/shopify/client";
 import { unitsSold } from "@/lib/flash-sales/sales";
 import { sitooStandardPrices, type StandardPrices } from "@/lib/flash-sales/select";
 
-export type EosReason = "stores" | "sale-tag" | "manual";
+/** "warehouse": stock only in the warehouse, no SALE tag — offered, not added (see items.ts). */
+export type EosReason = "stores" | "sale-tag" | "manual" | "warehouse";
 
 export interface EosCandidate {
   colorwayId: string;
@@ -136,6 +139,9 @@ export async function eosCandidates(
     if (storeStock > 0) reason = "stores";
     else if (c.tags.some(isSaleTag) && storeStock + warehouseStock > 0) reason = "sale-tag";
     else if (extra.has(c.id)) reason = "manual";
+    // Warehouse only: offered as an opt-in pool, never added on its own. Not
+    // next season's products — they have no place in an end-of-season sale.
+    else if (warehouseStock > 0 && !isUpcoming(c.entries.map((e) => e.season.code), c.tags)) reason = "warehouse";
     if (!reason) continue;
     rows.push(toCandidate(c, reason, storeStock, warehouseStock, sold));
   }
@@ -312,4 +318,11 @@ export function productTitle(style: string, name: string): string {
   if (!st) return nm;
   if (nm.toLowerCase().startsWith(st.toLowerCase())) return nm;
   return `${st} ${nm}`.trim();
+}
+
+/** A product whose newest season is after the one selling now (e.g. SS27 while FW26 sells). */
+export function isUpcoming(codes: string[], tags: string[] = []): boolean {
+  const shown = displaySeason(codes, tags);
+  const v = shown ? seasonSortValue(shown) : null;
+  return v != null && v > seasonSortValue(currentSellingSeason())!;
 }

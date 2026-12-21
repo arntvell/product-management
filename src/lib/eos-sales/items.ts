@@ -52,7 +52,8 @@ export async function refreshItems(
   const ids = new Map(fresh.map((c) => [c.colorwayId, randomUUID()]));
   for (let i = 0; i < fresh.length; i += 500) {
     await prisma.eosItem.createMany({
-      data: fresh.slice(i, i + 500).map((c) => ({ id: ids.get(c.colorwayId)!, saleId, colorwayId: c.colorwayId, reason: c.reason, ...itemData(c) })),
+      // Warehouse-only products come in taken off: offered, not added.
+      data: fresh.slice(i, i + 500).map((c) => ({ id: ids.get(c.colorwayId)!, saleId, colorwayId: c.colorwayId, reason: c.reason, excluded: c.reason === "warehouse", ...itemData(c) })),
       skipDuplicates: true,
     });
   }
@@ -82,6 +83,9 @@ export async function refreshItems(
         "storeStock" = v.ss, "warehouseStock" = v.ws, "soldStores" = v.so, "soldOnline" = v.sn,
         "fullPrice" = CASE WHEN e."appliedPercent" IS NULL THEN v.fullp ELSE e."fullPrice" END,
         "reason" = CASE WHEN e."reason" = 'manual' THEN e."reason" ELSE v.reason END,
+        -- A warehouse-only product still waiting in the pool joins the sale by
+        -- itself once it qualifies (stock reaches a store, or a SALE tag).
+        "excluded" = CASE WHEN e."reason" = 'warehouse' AND e."excluded" AND v.reason IN ('stores', 'sale-tag') THEN false ELSE e."excluded" END,
         "stale" = false
       FROM unnest(
         ${col((c) => byCw.get(c.colorwayId)!.id)}::text[], ${col((c) => c.colorwaySku)}::text[], ${col((c) => c.title)}::text[],

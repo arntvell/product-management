@@ -206,3 +206,13 @@ test("a draft round never goes live", () => {
   const rounds = [{ number: 1, state: "DRAFT" as const, startsAt: new Date(0), storesStartsAt: null }];
   assert.deepEqual(channelRounds(rounds, new Date()), { online: null, stores: null });
 });
+
+test("next season's products are upcoming; this and older seasons are not", async () => {
+  const { isUpcoming } = await import("./eligible");
+  // Tests run in the calendar's FW26 (December 2026) unless SELLING_SEASON is set.
+  if (process.env.SELLING_SEASON) return;
+  assert.equal(isUpcoming(["SS27"]), true);
+  assert.equal(isUpcoming(["CONTINUITY", "FW26"]), false);
+  assert.equal(isUpcoming(["CONTINUITY"], ["SS25"]), false);
+  assert.equal(isUpcoming(["CONTINUITY"]), false);
+});
