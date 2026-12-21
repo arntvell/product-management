@@ -33,7 +33,7 @@ import type { EosSale, Prisma } from "@/generated/prisma/client";
 import { shopifyGraphQL } from "@/lib/shopify/client";
 import { createPricelist, createVoucher, getVoucher, resolveTarget, setPricelistItems, updatePricelist, updateVoucher } from "@/lib/sitoo/client";
 import { fetchProducts, sitooStandardPrices, type LiveProduct } from "@/lib/flash-sales/select";
-import { effectivePercent, eosSalePrice, planVariant, resolvePending } from "./discounts";
+import { channelRounds, effectivePercent, eosSalePrice, planVariant, resolvePending, roundStateFor } from "./discounts";
 import { skusInFlashOnly } from "@/lib/flash-sales/run";
 
 const CLAIM_MS = 290_000;
@@ -81,17 +81,30 @@ async function pool<T>(items: T[], n: number, fn: (t: T) => Promise<void>) {
 type ItemRow = Prisma.EosItemGetPayload<{ include: { variants: true; discounts: true } }>;
 
 /** The percent every item should be at now: the live round's, carried forward. 0 = full price. */
-async function targets(saleId: string): Promise<{ items: ItemRow[]; target: Map<string, number>; liveRound: number | null }> {
-  const rounds = await prisma.eosRound.findMany({ where: { saleId }, select: { id: true, number: true, state: true } });
-  const live = rounds.find((r) => r.state === "LIVE");
+/**
+ * The percent every item should be at now, per channel: each channel's live
+ * round, carried forward. 0 = full price. Online and the stores can be in
+ * different rounds (round 1 launching online first).
+ */
+async function targets(saleId: string): Promise<{
+  items: ItemRow[];
+  online: Map<string, number>;
+  stores: Map<string, number>;
+  onlineRound: number | null;
+  storesRound: number | null;
+}> {
+  const sale = await prisma.eosSale.findUniqueOrThrow({ where: { id: saleId }, select: { onlineRound: true, storesRound: true } });
+  const rounds = await prisma.eosRound.findMany({ where: { saleId }, select: { id: true, number: true } });
   const items = await prisma.eosItem.findMany({ where: { saleId }, include: { variants: true, discounts: true } });
-  const target = new Map<string, number>();
+  const online = new Map<string, number>();
+  const stores = new Map<string, number>();
   for (const it of items) {
     const by = new Map(it.discounts.map((d) => [d.roundId, d.percentOff]));
-    const pct = !live || it.excluded ? 0 : effectivePercent(rounds, by, live.number) ?? 0;
-    target.set(it.id, it.fullPrice == null ? 0 : pct);
+    const at = (n: number | null) => (n == null || it.excluded || it.fullPrice == null ? 0 : effectivePercent(rounds, by, n) ?? 0);
+    online.set(it.id, at(sale.onlineRound));
+    stores.set(it.id, at(sale.storesRound));
   }
-  return { items, target, liveRound: live?.number ?? null };
+  return { items, online, stores, onlineRound: sale.onlineRound, storesRound: sale.storesRound };
 }
 
 /** Items whose shop prices are not where the live round wants them. */
@@ -386,18 +399,23 @@ const fmtTally = (t: Record<string, number>) => Object.entries(t).map(([k, n]) =
 // Rounds, sync, end
 // ---------------------------------------------------------------------------
 
-/** Make the latest due round LIVE and the ones before it DONE. True if the live round changed. */
+/**
+ * Move each channel to its latest due round, and the rounds' states with them.
+ * True when either channel changed round (a sync is then requested).
+ */
 export async function promoteRounds(saleId: string, now = new Date()): Promise<boolean> {
+  const sale = await prisma.eosSale.findUniqueOrThrow({ where: { id: saleId }, select: { onlineRound: true, storesRound: true } });
   const rounds = await prisma.eosRound.findMany({ where: { saleId }, orderBy: { number: "asc" } });
-  const due = rounds.filter((r) => (r.state === "SCHEDULED" || r.state === "LIVE") && r.startsAt && r.startsAt <= now);
-  const top = due[due.length - 1];
-  if (!top || top.state === "LIVE") return false;
-  await prisma.$transaction([
-    prisma.eosRound.updateMany({ where: { saleId, number: { lt: top.number }, state: { in: ["LIVE", "SCHEDULED"] } }, data: { state: "DONE" } }),
-    prisma.eosRound.update({ where: { id: top.id }, data: { state: "LIVE", startedAt: now } }),
-    prisma.eosSale.update({ where: { id: saleId }, data: { syncRequested: true } }),
-  ]);
-  return true;
+  const ch = channelRounds(rounds, now);
+  const ops = [];
+  for (const r of rounds) {
+    const state = roundStateFor(r, ch);
+    if (state !== r.state) ops.push(prisma.eosRound.update({ where: { id: r.id }, data: { state, ...(state === "LIVE" && !r.startedAt ? { startedAt: now } : {}) } }));
+  }
+  const moved = ch.online !== sale.onlineRound || ch.stores !== sale.storesRound;
+  if (moved) ops.push(prisma.eosSale.update({ where: { id: saleId }, data: { onlineRound: ch.online, storesRound: ch.stores, syncRequested: true } }));
+  if (ops.length) await prisma.$transaction(ops);
+  return moved;
 }
 
 /** Bring the shops in line with the live round. Resumable. */
@@ -409,20 +427,22 @@ export async function syncSale(id: string, deadline: number): Promise<string> {
       await release(id);
       return `not synced: sale is ${sale.state.toLowerCase()}`;
     }
-    const { items, target, liveRound } = await targets(id);
-    if (liveRound == null) {
+    const t = await targets(id);
+    if (t.onlineRound == null && t.storesRound == null) {
       await release(id, { syncRequested: false });
       return "no round is live yet";
     }
-    const pending = pendingItems(items, target);
-    const online = await syncOnline(sale, pending, target, deadline);
+    // Before its online start a round is not online: every product stays (or
+    // goes back to) what the online round says — full price before round 1.
+    const pending = pendingItems(t.items, t.online);
+    const online = await syncOnline(sale, pending, t.online, deadline);
     // Stores after online, from fresh rows: the online step adds the sizes
     // Shopify sells that Origio does not hold, and the till list needs them too.
     const fresh = await targets(id);
     let sitoo: Prisma.EosSaleUpdateInput = {};
     let storesFailed = false;
     try {
-      sitoo = await syncSitoo(sale, fresh.items, fresh.target);
+      sitoo = await syncSitoo(sale, fresh.items, fresh.stores);
     } catch (err) {
       storesFailed = true;
       const msg = err instanceof Error ? err.message : String(err);
@@ -432,7 +452,9 @@ export async function syncSale(id: string, deadline: number): Promise<string> {
       ...sitoo,
       // A store failure keeps the request open, so the cron tries the tills again.
       ...(online.done && !storesFailed ? { syncRequested: false } : {}),
-      lastResult: `Round ${liveRound}${online.done ? "" : " (continues next run)"}: ${fmtTally(online.tally)}.`,
+      lastResult:
+        `Online round ${t.onlineRound ?? "— (not started)"}, stores round ${t.storesRound ?? "— (not started)"}` +
+        `${online.done ? "" : " (continues next run)"}. Online: ${fmtTally(online.tally)}.`,
     });
     return online.done ? "synced" : "continuing";
   } catch (err) {

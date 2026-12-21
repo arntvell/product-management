@@ -369,7 +369,9 @@ export function EosSetList({ id }: { id: string }) {
                 {rounds.map((r) => (
                   <div key={r.id} style={{ width: COL.round }} className={cn("px-2 leading-tight", r.id === roundId && "bg-hover")}>
                     <div className="truncate">{r.name ?? `R${r.number}`}</div>
-                    <div className="normal-case text-[11px] text-subtle">{r.state === "LIVE" ? "live" : r.startsAt ? fmtWhen(new Date(r.startsAt)) : r.state.toLowerCase()}</div>
+                    <div className="normal-case text-[11px] text-subtle" title={r.storesStartsAt ? `Online ${r.startsAt ? fmtWhen(new Date(r.startsAt)) : "—"} · stores ${fmtWhen(new Date(r.storesStartsAt))}` : undefined}>
+                      {r.state === "LIVE" ? liveWhere(r, sale).toLowerCase() : r.startsAt ? `${fmtWhen(new Date(r.startsAt))}${r.storesStartsAt ? " +stores" : ""}` : r.state.toLowerCase()}
+                    </div>
                   </div>
                 ))}
                 <div style={{ width: COL.weeks }} className="pr-3 text-right leading-tight" title={`Weeks to sell what is on hand, at the last ${days} days' pace. Discounts scale sales by ((1 − new) / (1 − current))^−${elasticity}.`}>
@@ -748,7 +750,7 @@ function RoundsPanel({ detail, editable, onChanged }: { detail: Detail; editable
     <Panel title="Rounds" description="Each round lists only what changes; everything else carries from the round before."
       actions={editable && <Button variant="outline" size="sm" onClick={() => call(`/api/eos-sales/${s.id}/rounds`, "POST", {})}>Add round</Button>}>
       <div className="flex flex-col divide-y divide-line">
-        {s.rounds.map((r) => <RoundRow key={`${r.id}|${r.name}|${r.startsAt}`} saleId={s.id} r={r} editable={editable} call={call} counts={roundCounts(detail, r)} />)}
+        {s.rounds.map((r) => <RoundRow key={`${r.id}|${r.name}|${r.startsAt}|${r.storesStartsAt}`} saleId={s.id} r={r} sale={s} editable={editable} call={call} counts={roundCounts(detail, r)} />)}
       </div>
     </Panel>
   );
@@ -764,31 +766,60 @@ function roundCounts(detail: Detail, r: Round) {
   return { own, on };
 }
 
-function RoundRow({ saleId, r, editable, call, counts }: {
+/** Where a live round is live: "online", "in the stores" or both. */
+function liveWhere(r: Round, sale: { onlineRound: number | null; storesRound: number | null }): string {
+  const on = sale.onlineRound === r.number, st = sale.storesRound === r.number;
+  return on && st ? "Live" : on ? "Live online" : st ? "Live in stores" : "Live";
+}
+
+function RoundRow({ saleId, r, sale, editable, call, counts }: {
   saleId: string;
   r: Round;
+  sale: { onlineRound: number | null; storesRound: number | null };
   editable: boolean;
   call: (url: string, method: string, body?: unknown, confirmText?: string) => Promise<void>;
   counts: { own: number; on: number };
 }) {
+  const asInput = (d: string | null) => toLocalInput(d ? new Date(d) : null);
   const [name, setName] = useState(r.name ?? "");
-  const [start, setStart] = useState(toLocalInput(r.startsAt ? new Date(r.startsAt) : null));
+  const [start, setStart] = useState(asInput(r.startsAt));
+  const [storesStart, setStoresStart] = useState(asInput(r.storesStartsAt));
+  // Round 1 usually launches online and in the stores on different days, so it
+  // shows both; later rounds share one start unless a store start is added.
+  const [separate, setSeparate] = useState(r.number === 1 || !!r.storesStartsAt);
   const url = `/api/eos-sales/${saleId}/rounds/${r.id}`;
   const notLive = r.state === "DRAFT" || r.state === "SCHEDULED";
+  const startedOnline = sale.onlineRound != null && sale.onlineRound >= r.number;
+  const startedStores = sale.storesRound != null && sale.storesRound >= r.number;
+  const iso = (v: string) => (v ? new Date(v).toISOString() : null);
   return (
-    <div className="flex flex-wrap items-center gap-3 py-2">
-      <span className="w-8 tabular-nums text-muted-foreground">{r.number}</span>
+    <div className="flex flex-wrap items-end gap-3 py-2">
+      <span className="w-8 self-center tabular-nums text-muted-foreground">{r.number}</span>
       <Input className="w-40" disabled={!editable} value={name} onChange={(e) => setName(e.target.value)} onBlur={() => name !== (r.name ?? "") && call(url, "PATCH", { name })} />
-      <Input type="datetime-local" className="w-56" disabled={!editable || !notLive} value={start} onChange={(e) => setStart(e.target.value)}
-        onBlur={() => start !== toLocalInput(r.startsAt ? new Date(r.startsAt) : null) && call(url, "PATCH", { startsAt: start ? new Date(start).toISOString() : null })} />
-      <StatusBadge {...ROUND_BADGE[r.state]} />
-      <span className="text-meta tabular-nums text-muted-foreground">{counts.own} set here · {counts.on} discounted</span>
+      <div className="flex flex-col gap-1">
+        <Label className="text-meta uppercase text-muted-foreground">{separate ? "Online" : "Online and stores"}</Label>
+        <Input type="datetime-local" className="w-56" disabled={!editable || startedOnline} value={start} onChange={(e) => setStart(e.target.value)}
+          onBlur={() => start !== asInput(r.startsAt) && call(url, "PATCH", { startsAt: iso(start) })} />
+      </div>
+      {separate ? (
+        <div className="flex flex-col gap-1">
+          <Label className="text-meta uppercase text-muted-foreground" title="Empty = the stores start with online">Stores</Label>
+          <Input type="datetime-local" className="w-56" disabled={!editable || startedStores} value={storesStart} onChange={(e) => setStoresStart(e.target.value)}
+            onBlur={() => storesStart !== asInput(r.storesStartsAt) && call(url, "PATCH", { storesStartsAt: iso(storesStart) })} />
+        </div>
+      ) : (
+        editable && notLive && <Button size="sm" variant="ghost" className="self-center" onClick={() => setSeparate(true)}>+ Separate store start</Button>
+      )}
+      <div className="flex items-center gap-3 self-center">
+        <StatusBadge {...ROUND_BADGE[r.state]} {...(r.state === "LIVE" ? { label: liveWhere(r, sale) } : {})} />
+        <span className="text-meta tabular-nums text-muted-foreground">{counts.own} set here · {counts.on} discounted</span>
+      </div>
       {editable && (
-        <div className="ml-auto flex gap-2">
+        <div className="ml-auto flex gap-2 self-center">
           {r.state === "DRAFT" && <Button size="sm" variant="outline" onClick={() => call(url, "PATCH", { action: "schedule" })}>Schedule</Button>}
           {r.state === "SCHEDULED" && <Button size="sm" variant="ghost" onClick={() => call(url, "PATCH", { action: "unschedule" })}>Unschedule</Button>}
           {notLive && (
-            <Button size="sm" variant="outline" onClick={() => call(url, "PATCH", { action: "start" }, `Start ${r.name ?? `round ${r.number}`} now? Its prices are pushed to the channels of this sale right away.`)}>Start now</Button>
+            <Button size="sm" variant="outline" onClick={() => call(url, "PATCH", { action: "start" }, `Start ${r.name ?? `round ${r.number}`} now, online and in the stores? Its prices are pushed right away.`)}>Start now</Button>
           )}
           {notLive && <Button size="sm" variant="ghost" onClick={() => call(url, "DELETE", undefined, `Delete ${r.name ?? `round ${r.number}`} and every discount set in it?`)}>Delete</Button>}
         </div>

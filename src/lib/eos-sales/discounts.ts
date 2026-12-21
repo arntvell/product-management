@@ -136,3 +136,41 @@ export function weeksToSellOut(onHand: number, weeklyRate: number): number {
   if (onHand <= 0) return 0;
   return weeklyRate > 0 ? onHand / weeklyRate : Infinity;
 }
+
+// ---------------------------------------------------------------------------
+// Which round each channel is in
+// ---------------------------------------------------------------------------
+
+export interface RoundTiming {
+  number: number;
+  state: "DRAFT" | "SCHEDULED" | "LIVE" | "DONE";
+  startsAt: Date | null;
+  /** Null = the stores start with online. */
+  storesStartsAt: Date | null;
+}
+
+/**
+ * The round each channel is in now: the latest scheduled (or started) round
+ * whose start in that channel has passed. Online and the stores can be in
+ * different rounds — round 1 often launches online a day before the tills.
+ */
+export function channelRounds(rounds: RoundTiming[], now: Date): { online: number | null; stores: number | null } {
+  let online: number | null = null;
+  let stores: number | null = null;
+  for (const r of [...rounds].sort((a, b) => a.number - b.number)) {
+    if (r.state === "DRAFT") continue;
+    const storesAt = r.storesStartsAt ?? r.startsAt;
+    if (r.startsAt && r.startsAt <= now) online = r.number;
+    if (storesAt && storesAt <= now) stores = r.number;
+  }
+  return { online, stores };
+}
+
+/** A round's state from where the channels are: live in either, done once both have moved past it. */
+export function roundStateFor(r: RoundTiming, ch: { online: number | null; stores: number | null }): RoundTiming["state"] {
+  if (r.state === "DRAFT") return "DRAFT";
+  if (r.number === ch.online || r.number === ch.stores) return "LIVE";
+  const passed = (c: number | null) => c != null && c > r.number;
+  if (passed(ch.online) && passed(ch.stores)) return "DONE";
+  return r.state === "DONE" ? "DONE" : "SCHEDULED";
+}

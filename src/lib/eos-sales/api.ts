@@ -65,14 +65,13 @@ export async function loadSaleDetail(id: string) {
     include: { discounts: { select: { roundId: true, percentOff: true, updatedBy: true, updatedAt: true } }, variants: true },
     orderBy: [{ brand: "asc" }, { title: "asc" }],
   });
-  const live = sale.rounds.find((r) => r.state === "LIVE");
   const target = new Map(
     items.map((it) => {
       const by = new Map(it.discounts.map((d) => [d.roundId, d.percentOff]));
-      return [it.id, !live || it.excluded || it.fullPrice == null ? 0 : effectivePercent(sale.rounds, by, live.number) ?? 0];
+      return [it.id, sale.onlineRound == null || it.excluded || it.fullPrice == null ? 0 : effectivePercent(sale.rounds, by, sale.onlineRound) ?? 0];
     })
   );
-  const pending = sale.state === "ACTIVE" && live ? pendingItems(items, target).length : 0;
+  const pending = sale.state === "ACTIVE" && sale.onlineRound != null ? pendingItems(items, target).length : 0;
   return {
     sale: { ...sale, elasticity: Number(sale.elasticity) },
     pending,

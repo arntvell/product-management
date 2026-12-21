@@ -1417,6 +1417,10 @@ model EosSale {
   sitooTag         String?
   sitooResult      String?
 
+  /// The round each channel is in now (round number), from the rounds' start
+  /// times. They differ while round 1 is live online but not yet in the stores.
+  onlineRound   Int?
+  storesRound   Int?
   /// Set by "Push changes" (or a round starting): the next run syncs prices.
   syncRequested Boolean   @default(false)
   claimedUntil  DateTime?
@@ -1449,7 +1453,10 @@ model EosRound {
   /// 1, 2, 3 … — order of the rounds; no limit.
   number    Int
   name      String?
+  /// When the round starts online (and in the stores, unless storesStartsAt is set).
   startsAt  DateTime?
+  /// A separate start in the stores (round 1 usually launches online first). Null = with online.
+  storesStartsAt DateTime?
   state     EosRoundState  @default(DRAFT)
   startedAt DateTime?
   createdAt DateTime       @default(now())

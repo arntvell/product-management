@@ -180,3 +180,29 @@ test("the sales window sets the weekly pace", () => {
   // Same 90 sold over 30 days is three times the pace.
   assert.ok(Math.abs(weeklyRateAt(90, 0, 0, 2, 30) - 21) < 1e-9);
 });
+
+// ---- separate launches per channel ------------------------------------------
+import { channelRounds, roundStateFor } from "./discounts";
+
+test("round 1 online a day before the stores; round 2 together", () => {
+  const d = (s: string) => new Date(s);
+  const rounds = [
+    { number: 1, state: "SCHEDULED" as const, startsAt: d("2026-12-26T06:00:00Z"), storesStartsAt: d("2026-12-27T09:00:00Z") },
+    { number: 2, state: "SCHEDULED" as const, startsAt: d("2027-01-05T06:00:00Z"), storesStartsAt: null },
+  ];
+  assert.deepEqual(channelRounds(rounds, d("2026-12-25T12:00:00Z")), { online: null, stores: null });
+  const day1 = channelRounds(rounds, d("2026-12-26T12:00:00Z"));
+  assert.deepEqual(day1, { online: 1, stores: null });
+  assert.equal(roundStateFor(rounds[0], day1), "LIVE");
+  assert.equal(roundStateFor(rounds[1], day1), "SCHEDULED");
+  assert.deepEqual(channelRounds(rounds, d("2026-12-27T12:00:00Z")), { online: 1, stores: 1 });
+  const r2 = channelRounds(rounds, d("2027-01-05T12:00:00Z"));
+  assert.deepEqual(r2, { online: 2, stores: 2 });
+  assert.equal(roundStateFor(rounds[0], r2), "DONE");
+  assert.equal(roundStateFor(rounds[1], r2), "LIVE");
+});
+
+test("a draft round never goes live", () => {
+  const rounds = [{ number: 1, state: "DRAFT" as const, startsAt: new Date(0), storesStartsAt: null }];
+  assert.deepEqual(channelRounds(rounds, new Date()), { online: null, stores: null });
+});
