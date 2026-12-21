@@ -45,6 +45,7 @@ const SHOW = [
   ["none", "No discount (in the round)"],
   ["changed", "Set in this round"],
   ["issues", "Push problems"],
+  ["consider", "To consider"],
   ["pool", "Warehouse only — not added"],
   ["excluded", "Taken off"],
   ["stale", "No longer eligible"],
@@ -129,6 +130,7 @@ export function EosSetList({ id }: { id: string }) {
     return { seasons: [...s].sort().reverse(), vendors: [...v].sort((a, b) => a.localeCompare(b)), categories: [...c].sort(), groups: [...g] };
   }, [data]);
 
+  const byId = useMemo(() => new Map((data?.items ?? []).map((i) => [i.id, i])), [data]);
   const pctIn = useCallback((it: Item, r: Round | undefined) => (r ? effectivePercent(rounds, it.d, r.number) : null), [rounds]);
 
   const filtered = useMemo(() => {
@@ -136,6 +138,7 @@ export function EosSetList({ id }: { id: string }) {
     return (data?.items ?? []).filter((it) => {
       const pool = it.reason === "warehouse" && it.excluded;
       if (show === "pool") { if (!pool) return false; }
+      else if (show === "consider") { if (!it.consider) return false; }
       else if (show === "excluded") { if (!it.excluded || pool) return false; }
       else if (show === "stale") { if (!it.stale) return false; }
       else if (it.excluded) return false;
@@ -260,6 +263,14 @@ export function EosSetList({ id }: { id: string }) {
     }
   };
 
+  /** After an action on marked products the marks are cleared. */
+  const clearMarks = () => setSelected(new Set());
+  const setConsider = (ids: string[], consider: boolean) => {
+    // Shown at once; the server confirms with the next read.
+    qc.setQueryData<Detail>(key, (old) => old && { ...old, items: old.items.map((it) => (ids.includes(it.id) ? { ...it, consider } : it)) });
+    return run("consider", () => api(`/api/eos-sales/${id}/items`, "PATCH", { itemIds: ids, consider }), () =>
+      consider ? `${ids.length} product(s) added to "To consider"` : `${ids.length} product(s) removed from "To consider"`);
+  };
   const setExcluded = (ids: string[], excluded: boolean) =>
     run("exclude", () => api(`/api/eos-sales/${id}/items`, "PATCH", { itemIds: ids, excluded }), () => `${ids.length} product(s) ${excluded ? "taken off" : "put back"}`);
 
@@ -284,6 +295,7 @@ export function EosSetList({ id }: { id: string }) {
     discounted: data.items.filter((i) => !i.excluded && (pctIn(i, round) ?? 0) > 0).length,
     /** Warehouse-only products offered but not added. */
     pool: data.items.filter((i) => i.reason === "warehouse" && i.excluded).length,
+    consider: data.items.filter((i) => i.consider).length,
   };
 
   return (
@@ -327,6 +339,9 @@ export function EosSetList({ id }: { id: string }) {
           })()}
           actions={
             <div className="flex items-center gap-2">
+              {counts.consider > 0 && show !== "consider" && (
+                <Button variant="ghost" size="sm" onClick={() => setShow("consider")}>{counts.consider} to consider</Button>
+              )}
               {counts.pool > 0 && show !== "pool" && (
                 <Button variant="ghost" size="sm" onClick={() => setShow("pool")} title="Products with stock only in the warehouse and no SALE tag. Not on the sale until someone adds them.">
                   {counts.pool} warehouse-only to review
@@ -360,9 +375,15 @@ export function EosSetList({ id }: { id: string }) {
 
           {selected.size > 0 && editable && (
             <BulkBar count={selected.size} onClear={() => setSelected(new Set())}>
-              <BulkDiscount label={round?.name ?? "round"} disabled={!round || round.state === "DONE"} onApply={(p) => round && setDiscount(round.id, [...selected], p)} />
-              <Button variant="inverse" size="sm" onClick={() => setExcluded([...selected], true)}>Take off sale</Button>
-              <Button variant="inverse" size="sm" onClick={() => setExcluded([...selected], false)}>{show === "pool" ? "Add to sale" : "Put back"}</Button>
+              <BulkDiscount label={round?.name ?? "round"} disabled={!round || round.state === "DONE"} onApply={(p) => { if (round) { setDiscount(round.id, [...selected], p); clearMarks(); } }} />
+              <Button variant="inverse" size="sm" onClick={() => { setExcluded([...selected], true); clearMarks(); }}>Take off sale</Button>
+              <Button variant="inverse" size="sm" onClick={() => { setExcluded([...selected], false); clearMarks(); }}>{show === "pool" ? "Add to sale" : "Put back"}</Button>
+              {[...selected].some((x) => !byId.get(x)?.consider) && (
+                <Button variant="inverse" size="sm" onClick={() => { setConsider([...selected], true); clearMarks(); }}>To consider</Button>
+              )}
+              {[...selected].some((x) => byId.get(x)?.consider) && (
+                <Button variant="inverse" size="sm" onClick={() => { setConsider([...selected], false); clearMarks(); }}>Remove from consider</Button>
+              )}
             </BulkBar>
           )}
 
@@ -476,6 +497,7 @@ export function EosSetList({ id }: { id: string }) {
                             {it.sku}
                             {it.reason !== "stores" && <span className="ml-2 normal-case">· {it.reason === "sale-tag" ? "SALE tag" : it.reason === "warehouse" ? (it.excluded ? "warehouse only — not added" : "warehouse only") : "added by hand"}</span>}
                             {it.stale && <span className="ml-2 normal-case">· no longer eligible</span>}
+                            {it.consider && <span className="ml-2 normal-case text-ink">· to consider</span>}
                             {!it.online && <span className="ml-2 normal-case">· stores only</span>}
                           </div>
                         </div>

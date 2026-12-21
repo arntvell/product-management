@@ -1503,6 +1503,8 @@ model EosItem {
   excluded         Boolean  @default(false)
   /// No longer eligible at the last refresh (stock gone). Kept, so its edits are not lost.
   stale            Boolean  @default(false)
+  /// Marked "to consider": a shared shortlist for a second look. Changes nothing in the shops.
+  consider         Boolean  @default(false)
 
   /// What is in the shops now: the percent last pushed, and how it went.
   appliedPercent   Int?

@@ -12,7 +12,8 @@ type Ctx = { params: Promise<{ id: string }> };
 
 // POST  /api/eos-sales/:id/items — add by SKU { skus } (colourway or size SKUs).
 //       Vintage, samples and imperfects are refused whatever is pasted.
-// PATCH /api/eos-sales/:id/items — { itemIds, excluded } take off / put back on the list
+// PATCH /api/eos-sales/:id/items — { itemIds, excluded?, consider? } take off / put back on
+//       the sale, and mark / unmark "to consider" (a shared shortlist)
 export async function POST(req: Request, { params }: Ctx) {
   const denied = await guard("catalog");
   if (denied) return denied;
@@ -41,9 +42,13 @@ export async function PATCH(req: Request, { params }: Ctx) {
   if (denied) return denied;
   const { id } = await params;
   try {
-    const { itemIds, excluded } = (await req.json()) as { itemIds?: string[]; excluded?: boolean };
-    if (!itemIds?.length || typeof excluded !== "boolean") return NextResponse.json({ error: "itemIds and excluded are required" }, { status: 400 });
-    const r = await prisma.eosItem.updateMany({ where: { saleId: id, id: { in: itemIds } }, data: { excluded } });
+    const { itemIds, excluded, consider } = (await req.json()) as { itemIds?: string[]; excluded?: boolean; consider?: boolean };
+    const data = {
+      ...(typeof excluded === "boolean" ? { excluded } : {}),
+      ...(typeof consider === "boolean" ? { consider } : {}),
+    };
+    if (!itemIds?.length || !Object.keys(data).length) return NextResponse.json({ error: "itemIds and excluded or consider are required" }, { status: 400 });
+    const r = await prisma.eosItem.updateMany({ where: { saleId: id, id: { in: itemIds } }, data });
     return NextResponse.json({ ok: true, changed: r.count });
   } catch (err) {
     return fail(err);

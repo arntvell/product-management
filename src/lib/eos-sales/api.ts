@@ -94,6 +94,7 @@ export async function loadSaleDetail(id: string) {
       soldStores: it.soldStores,
       soldOnline: it.soldOnline,
       excluded: it.excluded,
+      consider: it.consider,
       stale: it.stale,
       appliedPercent: it.appliedPercent,
       pushState: it.pushState,
