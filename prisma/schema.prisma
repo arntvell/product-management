@@ -1460,8 +1460,12 @@ model EosRound {
   state     EosRoundState  @default(DRAFT)
   startedAt DateTime?
   createdAt DateTime       @default(now())
+  /// When the suggested discounts for this round were last computed, and how.
+  suggestedAt  DateTime?
+  suggestNote  String?
 
-  discounts EosDiscount[]
+  discounts   EosDiscount[]
+  suggestions EosSuggestion[]
 
   @@unique([saleId, number])
 }
@@ -1514,7 +1518,8 @@ model EosItem {
   tagsAdded        String[]
   pushedAt         DateTime?
 
-  discounts EosDiscount[]
+  discounts   EosDiscount[]
+  suggestions EosSuggestion[]
   variants  EosVariant[]
 
   @@unique([saleId, colorwayId])
@@ -1532,6 +1537,25 @@ model EosDiscount {
   percentOff Int
   updatedBy  String?
   updatedAt  DateTime @updatedAt
+
+  @@unique([itemId, roundId])
+  @@index([roundId])
+}
+
+/// A suggested discount for a product in a round, from the pricing model.
+/// Advice only: it never reaches the shops. A person accepts it, which writes
+/// an EosDiscount in their name, or sets something else.
+model EosSuggestion {
+  id         String   @id @default(cuid())
+  itemId     String
+  item       EosItem  @relation(fields: [itemId], references: [id], onDelete: Cascade)
+  roundId    String
+  round      EosRound @relation(fields: [roundId], references: [id], onDelete: Cascade)
+  /// Null = no suggestion; `reason` says why (e.g. nowhere to sell it).
+  percentOff Int?
+  /// One line a person can check: demand, stock, weeks to clear, margin.
+  reason     String
+  createdAt  DateTime @default(now())
 
   @@unique([itemId, roundId])
   @@index([roundId])

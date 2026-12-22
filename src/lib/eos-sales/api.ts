@@ -62,7 +62,11 @@ export async function loadSaleDetail(id: string) {
   if (!sale) return null;
   const items = await prisma.eosItem.findMany({
     where: { saleId: id },
-    include: { discounts: { select: { roundId: true, percentOff: true, updatedBy: true, updatedAt: true } }, variants: true },
+    include: {
+      discounts: { select: { roundId: true, percentOff: true, updatedBy: true, updatedAt: true } },
+      suggestions: { select: { roundId: true, percentOff: true, reason: true } },
+      variants: true,
+    },
     orderBy: [{ brand: "asc" }, { title: "asc" }],
   });
   const target = new Map(
@@ -102,6 +106,8 @@ export async function loadSaleDetail(id: string) {
       sizes: it.variants.length,
       /** roundId → percent, as set (not carried). */
       d: Object.fromEntries(it.discounts.map((x) => [x.roundId, x.percentOff])),
+      /** roundId → the model's suggestion for that round (p null = none, `why` says why). Advice only. */
+      s: Object.fromEntries(it.suggestions.map((x) => [x.roundId, { p: x.percentOff, why: x.reason }])),
       /** roundId → "who, when" of the last edit. */
       by: Object.fromEntries(it.discounts.map((x) => [x.roundId, `${x.updatedBy ?? "someone"} · ${x.updatedAt.toISOString()}`])),
     })),

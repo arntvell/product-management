@@ -44,6 +44,7 @@ const SHOW = [
   ["discounted", "Discounted (in the round)"],
   ["none", "No discount (in the round)"],
   ["changed", "Set in this round"],
+  ["differs", "Suggestion differs (in the round)"],
   ["issues", "Push problems"],
   ["consider", "To consider"],
   ["pool", "Warehouse only — not added"],
@@ -56,7 +57,7 @@ const ROW_H = 52;
 const SIZES_HEAD = 34;
 const SIZE_ROW = 30;
 const HEAD_H = 40;
-const COL = { check: 40, product: 320, season: 96, category: 120, stores: 64, whs: 64, sold: 72, st: 60, full: 84, round: 118, weeks: 150, status: 200 };
+const COL = { check: 40, product: 320, season: 96, category: 120, stores: 64, whs: 64, sold: 72, st: 60, full: 84, round: 118, suggest: 132, weeks: 150, status: 200 };
 const GENDERS = ["Men", "Women", "Unisex", "No gender"];
 
 /** The group a product is listed under: its vendor, and Livid split by gender. */
@@ -132,6 +133,11 @@ export function EosSetList({ id }: { id: string }) {
 
   const byId = useMemo(() => new Map((data?.items ?? []).map((i) => [i.id, i])), [data]);
   const pctIn = useCallback((it: Item, r: Round | undefined) => (r ? effectivePercent(rounds, it.d, r.number) : null), [rounds]);
+  /** The model suggests something other than what the round has (set or carried). */
+  const differs = useCallback((it: Item, r: Round) => {
+    const sg = it.s[r.id];
+    return !!sg && sg.p != null && sg.p !== (effectivePercent(rounds, it.d, r.number) ?? 0);
+  }, [rounds]);
 
   const filtered = useMemo(() => {
     const needle = q.trim().toLowerCase();
@@ -151,10 +157,11 @@ export function EosSetList({ id }: { id: string }) {
       if (show === "discounted" && !(p > 0)) return false;
       if (show === "none" && p > 0) return false;
       if (show === "changed" && (!round || it.d[round.id] == null)) return false;
+      if (show === "differs" && (!round || !differs(it, round))) return false;
       if (show === "issues" && !(it.pushState === "FAILED" || it.pushState === "KEPT" || it.pushState === "RESTORE_FAILED" || (it.pushNote && it.pushState !== "APPLIED"))) return false;
       return true;
     });
-  }, [data, q, seasons, vendors, categories, genders, show, round, pctIn]);
+  }, [data, q, seasons, vendors, categories, genders, show, round, pctIn, differs]);
 
   // ---- sell-out estimate ------------------------------------------------------
   const elasticity = sale?.elasticity ?? 2;
@@ -227,7 +234,7 @@ export function EosSetList({ id }: { id: string }) {
   });
   useEffect(() => { virtualizer.measure(); }, [rows, virtualizer]);
 
-  const width = COL.check + COL.product + COL.season + COL.category + COL.stores + COL.whs + COL.sold + COL.st + COL.full + rounds.length * COL.round + COL.weeks + COL.status;
+  const width = COL.check + COL.product + COL.season + COL.category + COL.stores + COL.whs + COL.sold + COL.st + COL.full + rounds.length * COL.round + COL.suggest + COL.weeks + COL.status;
 
   // ---- writes ----------------------------------------------------------------
   /** Set (or clear, with null) a round's discount for items — optimistic, then re-read. */
@@ -271,6 +278,10 @@ export function EosSetList({ id }: { id: string }) {
     return run("consider", () => api(`/api/eos-sales/${id}/items`, "PATCH", { itemIds: ids, consider }), () =>
       consider ? `${ids.length} product(s) added to "To consider"` : `${ids.length} product(s) removed from "To consider"`);
   };
+  /** Use the model's suggestion as the round's discount, in this person's name. */
+  const acceptSuggestions = (rid: string, ids: string[]) =>
+    run("accept", () => api(`/api/eos-sales/${id}/rounds/${rid}/suggestions`, "POST", { itemIds: ids }), (r: { accepted: number; skipped: number }) =>
+      `${r.accepted} suggestion(s) used${r.skipped ? `, ${r.skipped} without one skipped` : ""}`);
   const setExcluded = (ids: string[], excluded: boolean) =>
     run("exclude", () => api(`/api/eos-sales/${id}/items`, "PATCH", { itemIds: ids, excluded }), () => `${ids.length} product(s) ${excluded ? "taken off" : "put back"}`);
 
@@ -296,6 +307,8 @@ export function EosSetList({ id }: { id: string }) {
     /** Warehouse-only products offered but not added. */
     pool: data.items.filter((i) => i.reason === "warehouse" && i.excluded).length,
     consider: data.items.filter((i) => i.consider).length,
+    /** Products where the suggestion for the editing round differs from what it has. */
+    differs: round ? data.items.filter((i) => !i.excluded && differs(i, round)).length : 0,
   };
 
   return (
@@ -328,6 +341,11 @@ export function EosSetList({ id }: { id: string }) {
           </Notice>
         )}
 
+        {round?.suggestedAt && (
+          <Notice title={`Suggested discounts for ${round.name ?? `round ${round.number}`} · ${fmtWhen(new Date(round.suggestedAt))}`}>
+            {round.suggestNote ? `${round.suggestNote} ` : ""}Advice only: nothing is set until someone uses a suggestion, and each one deserves a critical look first.
+          </Notice>
+        )}
         <SettingsPanel key={`${sale.endsAt}|${sale.tagsAdd.join(",")}|${sale.elasticity}`} detail={data} editable={editable} onChanged={reload} />
         <RoundsPanel detail={data} editable={editable} onChanged={reload} />
 
@@ -339,6 +357,9 @@ export function EosSetList({ id }: { id: string }) {
           })()}
           actions={
             <div className="flex items-center gap-2">
+              {counts.differs > 0 && show !== "differs" && (
+                <Button variant="ghost" size="sm" onClick={() => setShow("differs")}>{counts.differs} differ from suggested</Button>
+              )}
               {counts.consider > 0 && show !== "consider" && (
                 <Button variant="ghost" size="sm" onClick={() => setShow("consider")}>{counts.consider} to consider</Button>
               )}
@@ -376,6 +397,9 @@ export function EosSetList({ id }: { id: string }) {
           {selected.size > 0 && editable && (
             <BulkBar count={selected.size} onClear={() => setSelected(new Set())}>
               <BulkDiscount label={round?.name ?? "round"} disabled={!round || round.state === "DONE"} onApply={(p) => { if (round) { setDiscount(round.id, [...selected], p); clearMarks(); } }} />
+              {round && round.state !== "DONE" && [...selected].some((x) => byId.get(x)?.s[round.id]?.p != null) && (
+                <Button variant="inverse" size="sm" onClick={() => { acceptSuggestions(round.id, [...selected]); clearMarks(); }}>Use suggestions</Button>
+              )}
               <Button variant="inverse" size="sm" onClick={() => { setExcluded([...selected], true); clearMarks(); }}>Take off sale</Button>
               <Button variant="inverse" size="sm" onClick={() => { setExcluded([...selected], false); clearMarks(); }}>{show === "pool" ? "Add to sale" : "Put back"}</Button>
               {[...selected].some((x) => !byId.get(x)?.consider) && (
@@ -409,6 +433,10 @@ export function EosSetList({ id }: { id: string }) {
                     </div>
                   </div>
                 ))}
+                <div style={{ width: COL.suggest }} className="px-2 leading-tight" title="The pricing model's suggestion for the editing round: advice only. Click one to use it.">
+                  <div>Suggested</div>
+                  <div className="normal-case text-[11px] text-subtle">{round ? (round.suggestedAt ? round.name ?? `R${round.number}` : "none yet") : "—"}</div>
+                </div>
                 <div style={{ width: COL.weeks }} className="pr-3 text-right leading-tight" title={`Weeks to sell what is on hand, at the last ${days} days' pace. Discounts scale sales by ((1 − new) / (1 − current))^−${elasticity}.`}>
                   <div className="whitespace-nowrap">Weeks to sell out</div>
                   <div className="normal-case text-[11px] text-subtle">now → {round?.name ?? "round"}</div>
@@ -457,6 +485,12 @@ export function EosSetList({ id }: { id: string }) {
                             )}
                           </div>
                         ))}
+                        <div style={{ width: COL.suggest }} className="px-2 text-meta text-muted-foreground">
+                          {(() => {
+                            const n = round ? row.items.filter((i) => differs(i, round)).length : 0;
+                            return n ? `${n} differ` : "";
+                          })()}
+                        </div>
                         <div style={{ width: COL.weeks }} className="pr-3 text-right" title={late ? "Will not sell out before the sale ends at this pace" : undefined}>
                           {k.now === k.atRound ? (
                             <span className={cn(late ? "font-medium text-ink underline decoration-dotted underline-offset-2" : "text-muted-foreground")}>{fmtWeeks(k.now)}</span>
@@ -523,6 +557,13 @@ export function EosSetList({ id }: { id: string }) {
                           />
                         </div>
                       ))}
+                      <div style={{ width: COL.suggest }} className="px-2">
+                        {round && (
+                          <SuggestCell sug={it.s[round.id]} current={effectivePercent(rounds, it.d, round.number) ?? 0}
+                            disabled={!editable || round.state === "DONE" || it.excluded || it.fullPrice == null}
+                            onUse={() => acceptSuggestions(round.id, [it.id])} />
+                        )}
+                      </div>
                       {(() => {
                         const k = kpi([it]);
                         const late = weeksLeft != null && k.atRound > weeksLeft;
@@ -614,6 +655,29 @@ function PercentCell({ own, carried, price, rounding, who, disabled, onCommit, o
       <span className={cn("text-meta tabular-nums", effective ? "text-ink" : "text-subtle")}>
         {price != null && effective ? kr(eosSalePrice(price, effective, rounding)) : ""}
       </span>
+    </div>
+  );
+}
+
+/**
+ * The model's suggestion for the editing round. Ink outline when it differs
+ * from what the round has; a click uses it (writes the round's discount in the
+ * clicker's name). The reason is in the tooltip.
+ */
+function SuggestCell({ sug, current, disabled, onUse }: { sug: { p: number | null; why: string } | undefined; current: number; disabled: boolean; onUse: () => void }) {
+  if (!sug) return <span className="text-meta text-subtle">—</span>;
+  const { p, why } = sug;
+  if (p == null) return <span className="text-meta text-subtle" title={why}>none</span>;
+  const same = p === current;
+  return (
+    <div className="flex items-center gap-1.5" title={why}>
+      <button type="button" disabled={disabled || same} onClick={onUse}
+        className={cn("h-8 min-w-12 border px-2 text-right tabular-nums disabled:cursor-default",
+          same ? "border-line text-subtle" : "border-ink text-ink hover:bg-ink hover:text-paper", disabled && !same && "opacity-50")}
+        aria-label={same ? `Suggested ${p}%, already set` : `Use suggested ${p}%`}>
+        {p}%
+      </button>
+      <span className="text-meta text-subtle">{same ? "✓" : current > p ? "↑ shallower" : "↓ deeper"}</span>
     </div>
   );
 }
