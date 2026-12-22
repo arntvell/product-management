@@ -28,7 +28,7 @@ export default async function Page({ params, searchParams }: { params: Promise<{
   }
   // Small copies through Next's image resizer: full-size originals made a
   // 53-product sheet 38 MB. Threadflow images go through their own proxy.
-  const thumb = (u: string) => u.startsWith("/api/external/") ? `/api/catalog/tf-image?ref=${encodeURIComponent(u)}` : (/^https:\/\/(cdn\.shopify\.com|[^/]+\.public\.blob\.vercel-storage\.com)\//.test(u) ? `/_next/image?url=${encodeURIComponent(u.replace(/_\d+x(\.\w+)(\?|$)/, "$1$2"))}&w=384&q=70` : u);
+  const thumb = (u: string) => u.startsWith("/api/external/") ? `/api/catalog/tf-image?ref=${encodeURIComponent(u)}` : (/^https:\/\/(cdn\.shopify\.com|[^/]+\.public\.blob\.vercel-storage\.com)\//.test(u) ? `/_next/image?url=${encodeURIComponent(u.replace(/_\d+x(\.\w+)(\?|$)/, "$1$2"))}&w=384&q=75` : u);
   const kr = (n: number) => `${Math.round(n).toLocaleString("nb-NO")} kr`;
   const start = d.round?.storesStartsAt ? new Date(d.round.storesStartsAt).toLocaleString("nb-NO", { timeZone: "Europe/Oslo", dateStyle: "long", timeStyle: "short" }) : null;
   const pieces = d.cards.reduce((n, c) => n + c.qty, 0);
