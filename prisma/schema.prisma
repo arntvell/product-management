@@ -1463,6 +1463,8 @@ model EosRound {
   /// When the suggested discounts for this round were last computed, and how.
   suggestedAt  DateTime?
   suggestNote  String?
+  /// The deepest discount the model may suggest for this round.
+  suggestMax   Int?
 
   discounts   EosDiscount[]
   suggestions EosSuggestion[]
@@ -1555,6 +1557,9 @@ model EosSuggestion {
   percentOff Int?
   /// One line a person can check: demand, stock, weeks to clear, margin.
   reason     String
+  /// The full-price units per week the model assumed for this product, so the
+  /// next round can compare what it actually sold with what was expected.
+  baseWeekly Float?
   createdAt  DateTime @default(now())
 
   @@unique([itemId, roundId])

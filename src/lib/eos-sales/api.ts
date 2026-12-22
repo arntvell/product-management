@@ -103,6 +103,8 @@ export async function loadSaleDetail(id: string) {
       appliedPercent: it.appliedPercent,
       pushState: it.pushState,
       pushNote: it.pushNote,
+      /** Carries tags this sale put on online. */
+      tagged: it.tagsAdded.length > 0,
       sizes: it.variants.length,
       /** roundId → percent, as set (not carried). */
       d: Object.fromEntries(it.discounts.map((x) => [x.roundId, x.percentOff])),

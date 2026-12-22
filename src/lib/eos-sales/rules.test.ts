@@ -216,3 +216,55 @@ test("next season's products are upcoming; this and older seasons are not", asyn
   assert.equal(isUpcoming(["CONTINUITY"], ["SS25"]), false);
   assert.equal(isUpcoming(["CONTINUITY"]), false);
 });
+
+test("tags go on products discounted in the next round before the sale starts, and come off those that drop out", async () => {
+  const { planTags } = await import("./run");
+  const base = { fullPrice: 1000 as unknown as never, shopifyProductId: "gid://p", appliedPercent: null, tagsAdded: [] as string[], excluded: false };
+  const items = [
+    { ...base, id: "a", discounts: [{ roundId: "r1", percentOff: 30 }] },
+    { ...base, id: "b", discounts: [{ roundId: "r2", percentOff: 40 }] }, // only from round 2
+    { ...base, id: "c", discounts: [{ roundId: "r1", percentOff: 20 }], excluded: true, tagsAdded: ["SALE"] }, // taken off: untag
+    { ...base, id: "d", discounts: [{ roundId: "r1", percentOff: 20 }], shopifyProductId: null }, // stores only
+    { ...base, id: "e", discounts: [], tagsAdded: ["SALE"], appliedPercent: 30 }, // price live: keep
+  ];
+  const before = planTags(items, rounds, null);
+  assert.equal(before.upcoming, 1);
+  assert.deepEqual(before.add.map((i) => i.id), ["a"]);
+  assert.deepEqual(before.remove.map((i) => i.id), ["c"]);
+  // Round 1 live: round 2's products can be tagged ahead too.
+  assert.deepEqual(planTags(items, rounds, 1).add.map((i) => i.id), ["a", "b"]);
+  // Remove mode takes off ours, but never from a product whose sale price is live.
+  assert.deepEqual(planTags(items, rounds, null, "remove").remove.map((i) => i.id), ["c"]);
+});
+
+test("re-suggest: a product that will clear anyway holds; an overstocked one ramps; never below what it carries", async () => {
+  const { bestPath, blend, observedRate } = await import("./suggest");
+  const rounds = [{ weeks: 1.3, max: 50 }, { weeks: 2, max: 60 }, { weeks: 0.9, max: 60 }, { weeks: 0.7, max: 70 }];
+  // Sells 10/wk at full price with 20 left: it clears at 20%, so deeper only gives money away.
+  const fast = bestPath({ rate: 10, stock: 20, full: 2000, cost: 350, core: false, current: 20, rounds });
+  assert.equal(fast.path[0], 20);
+  // 1/wk with 200 in stock: go deep, step by step, within the caps.
+  const slow = bestPath({ rate: 1, stock: 200, full: 2000, cost: 350, core: false, current: 20, rounds });
+  assert.ok(slow.path[0] > 20 && slow.path[0] <= 50);
+  for (let i = 1; i < slow.path.length; i++) assert.ok(slow.path[i] >= slow.path[i - 1] && slow.path[i] <= rounds[i].max);
+  // Carried deeper than the cap: hold, never go back up in price.
+  assert.equal(bestPath({ rate: 1, stock: 5, full: 2000, cost: 350, core: false, current: 55, rounds }).path[0], 55);
+  // A core product keeps 75% of its cost if left: less reason to go deep than a seasonal one.
+  const core = bestPath({ rate: 1, stock: 200, full: 2000, cost: 900, core: true, current: 20, rounds });
+  const seasonal = bestPath({ rate: 1, stock: 200, full: 2000, cost: 900, core: false, current: 20, rounds });
+  assert.ok(core.path[0] <= seasonal.path[0]);
+  // 6 sold in a week at 30% (lift 2.45) ≈ 2.4/wk at full price; one week of data weighs half against two of prior.
+  assert.ok(Math.abs(observedRate(6, 1, 30) - 6 / 2.45) < 1e-9);
+  assert.ok(Math.abs(blend(3, 1, 0) - 1) < 1e-9);
+});
+
+test("re-suggest: from full price the first step is 15%; clearance trades a little profit for more units", async () => {
+  const { bestPath } = await import("./suggest");
+  const rounds = [{ weeks: 1.3, max: 50 }, { weeks: 2, max: 60 }, { weeks: 0.9, max: 60 }, { weeks: 0.7, max: 70 }];
+  const x = { rate: 1, stock: 200, full: 2000, cost: 350, core: false, current: 0, rounds };
+  for (const p of [bestPath(x), bestPath(x, 0.1)]) assert.ok(p.path.every((d) => d === 0 || d >= 15));
+  const pure = bestPath({ ...x, current: 40 });
+  const clear = bestPath({ ...x, current: 40 }, 0.1);
+  assert.ok(clear.sold > pure.sold && clear.value >= pure.value * 0.9 - 1e-6);
+  assert.ok(clear.path.at(-1)! > 40);
+});

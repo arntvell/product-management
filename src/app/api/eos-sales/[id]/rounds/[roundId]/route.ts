@@ -9,7 +9,7 @@ export const maxDuration = 300;
 
 type Ctx = { params: Promise<{ id: string; roundId: string }> };
 
-// PATCH  /api/eos-sales/:id/rounds/:roundId — { name?, startsAt?, storesStartsAt?, action?: "schedule" | "unschedule" | "start" }
+// PATCH  /api/eos-sales/:id/rounds/:roundId — { name?, startsAt?, storesStartsAt?, suggestMax?, action?: "schedule" | "unschedule" | "start" }
 //   startsAt is the online start (and the stores', unless storesStartsAt is set;
 //   null clears it back to "with online"). A channel's start can be changed
 //   until that channel has started the round.
@@ -19,7 +19,7 @@ export async function PATCH(req: Request, { params }: Ctx) {
   if (denied) return denied;
   const { id, roundId } = await params;
   try {
-    const body = (await req.json()) as { name?: string; startsAt?: string | null; storesStartsAt?: string | null; action?: string };
+    const body = (await req.json()) as { name?: string; startsAt?: string | null; storesStartsAt?: string | null; suggestMax?: number | null; action?: string };
     const sale = await prisma.eosSale.findUnique({ where: { id }, include: { rounds: { orderBy: { number: "asc" } } } });
     const round = sale?.rounds.find((r) => r.id === roundId);
     if (!sale || !round) return NextResponse.json({ error: "Not found" }, { status: 404 });
@@ -32,8 +32,13 @@ export async function PATCH(req: Request, { params }: Ctx) {
       const d = new Date(v);
       return Number.isNaN(d.getTime()) ? undefined : d;
     };
-    const data: { name?: string; startsAt?: Date | null; storesStartsAt?: Date | null; state?: "DRAFT" | "SCHEDULED" } = {};
+    const data: { name?: string; startsAt?: Date | null; storesStartsAt?: Date | null; suggestMax?: number | null; state?: "DRAFT" | "SCHEDULED" } = {};
     if (body.name !== undefined) data.name = body.name.trim() || `Round ${round.number}`;
+    if (body.suggestMax !== undefined) {
+      const m = body.suggestMax == null ? null : Number(body.suggestMax);
+      if (m != null && !(Number.isInteger(m) && m % 5 === 0 && m >= 5 && m <= 90)) return NextResponse.json({ error: "Max suggested discount must be 5–90 in steps of 5" }, { status: 400 });
+      data.suggestMax = m;
+    }
     if (body.startsAt !== undefined) {
       if (startedOnline) return NextResponse.json({ error: "This round has already started online" }, { status: 409 });
       const d = parse(body.startsAt);

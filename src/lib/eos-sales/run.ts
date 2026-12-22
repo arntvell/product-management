@@ -579,3 +579,121 @@ export async function skusInLiveEos(skus: string[]): Promise<Set<string>> {
   });
   return new Set(rows.map((r) => r.sku.toUpperCase()));
 }
+
+// ---------------------------------------------------------------------------
+// Tags ahead of prices
+// ---------------------------------------------------------------------------
+//
+// The sale's online tags (e.g. SALE_FW26) can go on before any price moves, so
+// the webshop can be merchandised in good time. Only tags a product LACKED are
+// recorded in `tagsAdded`, so the end of the sale never strips a tag a product
+// already had. A tag failure is reported, never recorded as a price failure
+// (pushState FAILED would pull the product into the next price sync at 0%,
+// which removes its tags again). Prices are not touched.
+
+type TagItem = Pick<ItemRow, "id" | "excluded" | "fullPrice" | "shopifyProductId" | "appliedPercent" | "tagsAdded"> & {
+  discounts: { roundId: string; percentOff: number }[];
+};
+
+/**
+ * Who should carry the tags: on the sale, on Shopify, discounted in the live
+ * online round or the next one (round 1 before the sale starts). `remove` = we
+ * tagged it, it no longer qualifies, and no sale price of ours is live on it.
+ */
+export function planTags<T extends TagItem>(
+  items: T[],
+  rounds: { id: string; number: number }[],
+  onlineRound: number | null,
+  mode: "sync" | "remove" = "sync"
+): { add: T[]; remove: T[]; upcoming: number | null } {
+  const nums = rounds.map((r) => r.number).sort((a, b) => a - b);
+  const upcoming = onlineRound == null ? nums[0] ?? null : nums.find((n) => n > onlineRound) ?? null;
+  const want = (it: T) => {
+    if (mode === "remove" || it.excluded || !it.shopifyProductId || it.fullPrice == null) return false;
+    const by = new Map(it.discounts.map((d) => [d.roundId, d.percentOff]));
+    const at = (n: number | null) => (n == null ? 0 : effectivePercent(rounds, by, n) ?? 0);
+    return at(onlineRound) > 0 || at(upcoming) > 0;
+  };
+  const add: T[] = [];
+  const remove: T[] = [];
+  for (const it of items) {
+    if (want(it)) add.push(it);
+    else if (it.tagsAdded.length && (it.appliedPercent ?? 0) === 0) remove.push(it);
+  }
+  return { add, remove, upcoming };
+}
+
+export interface TagRun {
+  dryRun: boolean;
+  tags: string[];
+  /** Products that should carry the tags / lose them (dry run: what would be touched). */
+  toTag: number;
+  toUntag: number;
+  added: number;
+  removed: number;
+  already: number;
+  errors: string[];
+  done: boolean;
+  upcoming: number | null;
+}
+
+/** Put the sale's tags on (or take them off) online, prices untouched. Resumable. */
+export async function pushTags(saleId: string, opts: { mode?: "sync" | "remove"; dryRun?: boolean; deadline: number }): Promise<TagRun> {
+  const mode = opts.mode ?? "sync";
+  const sale = await prisma.eosSale.findUniqueOrThrow({ where: { id: saleId } });
+  const rounds = await prisma.eosRound.findMany({ where: { saleId }, select: { id: true, number: true } });
+  const items = await prisma.eosItem.findMany({
+    where: { saleId },
+    select: { id: true, excluded: true, fullPrice: true, shopifyProductId: true, appliedPercent: true, tagsAdded: true, discounts: { select: { roundId: true, percentOff: true } } },
+  });
+  const plan = planTags(items, rounds, sale.onlineRound, mode);
+  const tags = sale.tagsAdd;
+  const out: TagRun = { dryRun: !!opts.dryRun, tags, toTag: plan.add.length, toUntag: plan.remove.length, added: 0, removed: 0, already: 0, errors: [], done: true, upcoming: plan.upcoming };
+  if (!sale.channels.includes("SHOPIFY")) throw new Error("Online (Shopify) is not a channel of this sale");
+  if (mode === "sync" && !tags.length) throw new Error("Set the online tags first (Sale → Online tags while discounted)");
+  if (opts.dryRun) return out;
+  if (!(await claim(saleId))) throw new Error("Another run is working on this sale — try again in a minute");
+  try {
+    const work = [...plan.add.map((it) => ({ it, on: true })), ...plan.remove.map((it) => ({ it, on: false }))];
+    for (let i = 0; i < work.length; i += 20) {
+      if (Date.now() > opts.deadline) {
+        out.done = false;
+        break;
+      }
+      const batch = work.slice(i, i + 20);
+      const live = new Map((await fetchProducts(batch.map((b) => b.it.shopifyProductId!).filter(Boolean))).map((p) => [p.id, p]));
+      await pool(batch, CONCURRENCY, async ({ it, on }) => {
+        const lp = live.get(it.shopifyProductId ?? "");
+        if (!lp) {
+          // Gone from Shopify: nothing of ours can be on it.
+          if (!on && it.tagsAdded.length) await prisma.eosItem.update({ where: { id: it.id }, data: { tagsAdded: [] } });
+          else if (on) out.errors.push(`${it.id}: not found on Shopify`);
+          return;
+        }
+        // Only what it lacks is added — and only that is ours to take off later.
+        const add = on ? tags.filter((t) => !lp.tags.includes(t)) : [];
+        const remove = on ? [] : it.tagsAdded.filter((t) => lp.tags.includes(t));
+        if (!add.length && !remove.length) {
+          if (on) out.already++;
+          if (!on && it.tagsAdded.length) await prisma.eosItem.update({ where: { id: it.id }, data: { tagsAdded: [] } });
+          return;
+        }
+        const r = await shopifyWrite(lp, [], add, remove).catch((err) => ({ priceErrs: [], tagErrs: [err instanceof Error ? err.message : String(err)] }));
+        if (r.tagErrs.length) {
+          out.errors.push(`${lp.title}: ${r.tagErrs.join("; ")}`);
+          return;
+        }
+        await prisma.eosItem.update({ where: { id: it.id }, data: { tagsAdded: on ? [...new Set([...it.tagsAdded, ...add])] : [] } });
+        if (on) out.added++;
+        else out.removed++;
+      });
+    }
+  } finally {
+    await release(saleId, {
+      lastResult:
+        `Tags ${tags.join(", ")}: ${out.added} tagged, ${out.already} already had them, ${out.removed} untagged` +
+        `${out.done ? "" : " (press again to continue)"}${out.errors.length ? `; ${out.errors.length} failed: ${out.errors.slice(0, 3).join(" | ")}` : ""}. Prices unchanged.`,
+    });
+  }
+  return out;
+}

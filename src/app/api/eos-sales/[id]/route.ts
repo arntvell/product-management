@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/db";
 import { fail, guard, loadSaleDetail, parseSettings } from "@/lib/eos-sales/api";
-import { endSale, promoteRounds, syncSale } from "@/lib/eos-sales/run";
+import { endSale, promoteRounds, pushTags, syncSale } from "@/lib/eos-sales/run";
 import { refreshSales } from "@/lib/eos-sales/items";
 
 export const dynamic = "force-dynamic";
@@ -12,7 +12,7 @@ type Ctx = { params: Promise<{ id: string }> };
 
 // GET    /api/eos-sales/:id   — the sale, its rounds and the whole set-list
 // PATCH  /api/eos-sales/:id   — settings { name, endsAt, channels, rounding, tagsAdd }
-// POST   /api/eos-sales/:id   — { action: "push" | "end" | "cancel" }
+// POST   /api/eos-sales/:id   — { action: "push" | "end" | "cancel" | "tags", mode?: "sync" | "remove", dryRun? }
 // DELETE /api/eos-sales/:id   — drafts and cancelled sales only
 export async function GET(_req: Request, { params }: Ctx) {
   const denied = await guard("read");
@@ -56,7 +56,7 @@ export async function POST(req: Request, { params }: Ctx) {
   if (denied) return denied;
   const { id } = await params;
   try {
-    const { action } = (await req.json()) as { action?: string };
+    const { action, mode, dryRun } = (await req.json()) as { action?: string; mode?: string; dryRun?: boolean };
     const sale = await prisma.eosSale.findUnique({ where: { id }, include: { rounds: true } });
     if (!sale) return NextResponse.json({ error: "Not found" }, { status: 404 });
     const deadline = Date.now() + 240_000;
@@ -72,10 +72,18 @@ export async function POST(req: Request, { params }: Ctx) {
         await prisma.eosSale.update({ where: { id }, data: { endsAt: new Date() } });
         return NextResponse.json({ ok: true, result: await endSale(id, deadline) });
       }
+      case "tags": {
+        // Tags ahead of prices, for merchandising the webshop before launch.
+        if (!["DRAFT", "ACTIVE"].includes(sale.state)) return NextResponse.json({ error: `Sale is ${sale.state.toLowerCase()}` }, { status: 409 });
+        const r = await pushTags(id, { mode: mode === "remove" ? "remove" : "sync", dryRun: !!dryRun, deadline });
+        return NextResponse.json({ ok: true, ...r });
+      }
       case "cancel": {
         const pushed = sale.rounds.some((r) => r.state === "LIVE" || r.state === "DONE");
         if (pushed || !["DRAFT", "ACTIVE"].includes(sale.state))
           return NextResponse.json({ error: "Prices have been pushed — end the sale instead" }, { status: 409 });
+        const tagged = await prisma.eosItem.count({ where: { saleId: id, NOT: { tagsAdded: { isEmpty: true } } } });
+        if (tagged) return NextResponse.json({ error: `${tagged} product(s) carry this sale's tags online — use Remove tags first` }, { status: 409 });
         await prisma.$transaction([
           prisma.eosRound.updateMany({ where: { saleId: id, state: "SCHEDULED" }, data: { state: "DRAFT" } }),
           prisma.eosSale.update({ where: { id }, data: { state: "CANCELLED" } }),
@@ -94,6 +102,8 @@ export async function DELETE(_req: Request, { params }: Ctx) {
   const denied = await guard("catalog");
   if (denied) return denied;
   const { id } = await params;
+  const tagged = await prisma.eosItem.count({ where: { saleId: id, NOT: { tagsAdded: { isEmpty: true } } } });
+  if (tagged) return NextResponse.json({ error: `${tagged} product(s) carry this sale's tags online — use Remove tags first` }, { status: 409 });
   const r = await prisma.eosSale.deleteMany({ where: { id, state: { in: ["DRAFT", "CANCELLED"] } } });
   if (!r.count) return NextResponse.json({ error: "Only drafts and cancelled sales can be deleted" }, { status: 409 });
   return NextResponse.json({ ok: true });

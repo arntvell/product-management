@@ -31,21 +31,32 @@ export interface LoomStock {
   stores: number;
   /** Locations holding any, largest first. */
   byLocation: { location: string; onHand: number }[];
+  /** Per size: on hand in the warehouse, in the stores, and per store. */
+  sizes: { sku: string; warehouse: number; stores: number; byStore: Record<string, number> }[];
 }
 
 function summarise(row: LoomProductRow): LoomStock {
   const by = new Map<string, number>();
   let warehouse = 0;
   let stores = 0;
+  const sizes: LoomStock["sizes"] = [];
   for (const v of row.variants) {
+    const size = { sku: v.variant_sku, warehouse: 0, stores: 0, byStore: {} as Record<string, number> };
+    sizes.push(size);
     for (const s of v.stock ?? []) {
       // On hand, not available: a reserved garment is still in the building,
       // and the question here is whether there is one to photograph.
       const n = Math.max(s.on_hand ?? 0, 0);
       if (!n) continue;
       by.set(s.location, (by.get(s.location) ?? 0) + n);
-      if (s.source === "pio") warehouse += n;
-      else stores += n;
+      if (s.source === "pio") {
+        warehouse += n;
+        size.warehouse += n;
+      } else {
+        stores += n;
+        size.stores += n;
+        size.byStore[s.location] = (size.byStore[s.location] ?? 0) + n;
+      }
     }
   }
   return {
@@ -53,6 +64,7 @@ function summarise(row: LoomProductRow): LoomStock {
     warehouse,
     stores,
     byLocation: [...by].map(([location, onHand]) => ({ location, onHand })).sort((a, b) => b.onHand - a.onHand),
+    sizes,
   };
 }
 

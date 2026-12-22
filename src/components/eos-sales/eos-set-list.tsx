@@ -309,6 +309,50 @@ export function EosSetList({ id }: { id: string }) {
     consider: data.items.filter((i) => i.consider).length,
     /** Products where the suggestion for the editing round differs from what it has. */
     differs: round ? data.items.filter((i) => !i.excluded && differs(i, round)).length : 0,
+    tagged: data.items.filter((i) => i.tagged).length,
+  };
+  const downloadWarehouse = async () => {
+    setBusy("warehouse");
+    try {
+      const r = await fetch(`/api/eos-sales/${id}/export/warehouse${round ? `?round=${round.number}` : ""}`);
+      if (!r.ok) throw new Error(((await r.json().catch(() => ({}))) as { error?: string }).error ?? `HTTP ${r.status}`);
+      const name = /filename="([^"]+)"/.exec(r.headers.get("content-disposition") ?? "")?.[1] ?? "warehouse-only.xlsx";
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(await r.blob());
+      a.download = name;
+      a.click();
+      URL.revokeObjectURL(a.href);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(null);
+    }
+  };
+  /** Dry run first, then the real thing after a confirm. Prices never move here. */
+  const pushTagsNow = async (mode: "sync" | "remove") => {
+    try {
+      setBusy("tags");
+      const plan = await api(`/api/eos-sales/${id}`, "POST", { action: "tags", mode, dryRun: true });
+      const tagList = sale.tagsAdd.join(", ");
+      const text = mode === "remove"
+        ? `Take ${tagList} off ${plan.toUntag} product(s) online? Only tags this sale added are removed; products whose sale price is live keep theirs.`
+        : `Put ${tagList} on ${plan.toTag} product(s) online (discounted in round ${plan.upcoming ?? "—"} or the live round)` +
+          `${plan.toUntag ? ` and take it off ${plan.toUntag} that no longer qualify` : ""}? Prices do not change.` +
+          (sale.tagsAdd.some((t: string) => /sale/i.test(t) && !/presale/i.test(t))
+            ? `\n\nNote: a tag containing "sale" makes the hourly colour-options job (same_product) treat these as sale products right away: they drop out of the colour options shown on full-price siblings, while still at full price.`
+            : "");
+      if (!plan.toTag && !plan.toUntag) { toast.message("Nothing to tag or untag"); return; }
+      if (!window.confirm(text)) return;
+      const r = await api(`/api/eos-sales/${id}`, "POST", { action: "tags", mode });
+      const msg = `${r.added} tagged, ${r.already} already had them, ${r.removed} untagged${r.done ? "" : " — press again to continue"}`;
+      if (r.errors.length) toast.error(`${msg}; ${r.errors.length} failed: ${r.errors.slice(0, 2).join(" | ")}`);
+      else toast.success(msg);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(null);
+      reload();
+    }
   };
 
   return (
@@ -322,6 +366,25 @@ export function EosSetList({ id }: { id: string }) {
             {editable && (
               <Button variant="outline" disabled={!!busy} onClick={() => run("refresh", () => api(`/api/eos-sales/${id}/refresh`, "POST"), (r: { added: number; stale: number }) => `${r.added} added, ${r.stale} no longer eligible`)}>
                 {busy === "refresh" ? "Refreshing…" : "Refresh list"}
+              </Button>
+            )}
+            <Button variant="outline" onClick={() => window.open(`/print/eos-sales/${id}${round ? `?round=${round.number}` : ""}`, "_blank")}
+              title="A printable sheet per round for the shop managers: picture, discount, full and sale price, sizes in stock. Pick a store, then Save as PDF.">
+              Store sheets (PDF)
+            </Button>
+            <Button variant="outline" disabled={!!busy} onClick={downloadWarehouse}
+              title="Excel: products discounted in this round with no stock in any store, only in the warehouse, per size, to send to the stores.">
+              {busy === "warehouse" ? "Building…" : "Warehouse → stores (Excel)"}
+            </Button>
+            {(sale.state === "DRAFT" || sale.state === "ACTIVE") && sale.channels.includes("SHOPIFY") && sale.tagsAdd.length > 0 && (
+              <Button variant="outline" disabled={!!busy} onClick={() => pushTagsNow("sync")}
+                title="Put the sale's online tags on every product discounted in the live or next round, before prices change, so the webshop can be merchandised. Prices are not touched.">
+                {busy === "tags" ? "Tagging…" : `Push tags${counts.tagged ? ` (${counts.tagged} tagged)` : ""}`}
+              </Button>
+            )}
+            {counts.tagged > 0 && (sale.state === "DRAFT" || sale.state === "ACTIVE") && (
+              <Button variant="ghost" disabled={!!busy} onClick={() => pushTagsNow("remove")} title="Take this sale's tags off again (not from products whose sale price is live)">
+                Remove tags
               </Button>
             )}
             {sale.state === "ACTIVE" && (
@@ -887,6 +950,25 @@ function RoundRow({ saleId, r, sale, editable, call, counts }: {
   // Round 1 usually launches online and in the stores on different days, so it
   // shows both; later rounds share one start unless a store start is added.
   const [separate, setSeparate] = useState(r.number === 1 || !!r.storesStartsAt);
+  const [cap, setCap] = useState(r.suggestMax == null ? "" : String(r.suggestMax));
+  const [suggesting, setSuggesting] = useState(false);
+  /** Suggest this round from the previous round's sales: a dry run shows the spread, then it is written. */
+  const resuggest = async () => {
+    const u = `${url}/resuggest`;
+    setSuggesting(true);
+    try {
+      const dry = await api(u, "POST", { dryRun: true });
+      const spread = Object.entries(dry.counts as Record<string, number>).sort(([a], [b]) => parseFloat(a) - parseFloat(b) || a.localeCompare(b)).map(([k, n]) => `${k}${/\d$/.test(k) ? "%" : ""}: ${n}`).join(", ");
+      if (!window.confirm(`Suggest ${r.name ?? `round ${r.number}`} from ${dry.daysObserved} days of sales?\n\n${spread}\n\nReplaces this round's suggestions. No discount is set until someone uses one.`)) return;
+      await api(u, "POST", {});
+      toast.success("Suggestions written — see the Suggested column");
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSuggesting(false);
+      await call(url, "PATCH", {}); // reload through the panel's refresh
+    }
+  };
   const url = `/api/eos-sales/${saleId}/rounds/${r.id}`;
   const notLive = r.state === "DRAFT" || r.state === "SCHEDULED";
   const startedOnline = sale.onlineRound != null && sale.onlineRound >= r.number;
@@ -910,6 +992,11 @@ function RoundRow({ saleId, r, sale, editable, call, counts }: {
       ) : (
         editable && notLive && <Button size="sm" variant="ghost" className="self-center" onClick={() => setSeparate(true)}>+ Separate store start</Button>
       )}
+      <div className="flex flex-col gap-1">
+        <Label className="text-meta uppercase text-muted-foreground" title="The deepest discount the model may suggest for this round">Max suggested</Label>
+        <Input className="w-20" inputMode="numeric" disabled={!editable} value={cap} placeholder="—" onChange={(e) => setCap(e.target.value.replace(/[^0-9]/g, ""))}
+          onBlur={() => cap !== (r.suggestMax == null ? "" : String(r.suggestMax)) && call(url, "PATCH", { suggestMax: cap ? Number(cap) : null })} />
+      </div>
       <div className="flex items-center gap-3 self-center">
         <StatusBadge {...ROUND_BADGE[r.state]} {...(r.state === "LIVE" ? { label: liveWhere(r, sale) } : {})} />
         <span className="text-meta tabular-nums text-muted-foreground">{counts.own} set here · {counts.on} discounted</span>
@@ -920,6 +1007,12 @@ function RoundRow({ saleId, r, sale, editable, call, counts }: {
           {r.state === "SCHEDULED" && <Button size="sm" variant="ghost" onClick={() => call(url, "PATCH", { action: "unschedule" })}>Unschedule</Button>}
           {notLive && (
             <Button size="sm" variant="outline" onClick={() => call(url, "PATCH", { action: "start" }, `Start ${r.name ?? `round ${r.number}`} now, online and in the stores? Its prices are pushed right away.`)}>Start now</Button>
+          )}
+          {notLive && r.number > 1 && (
+            <Button size="sm" variant="outline" disabled={suggesting} onClick={resuggest}
+              title="Suggest this round's discounts from how each product sold at its current discount, and its stock. Advice only.">
+              {suggesting ? "Suggesting…" : "Suggest from sales"}
+            </Button>
           )}
           {notLive && <Button size="sm" variant="ghost" onClick={() => call(url, "DELETE", undefined, `Delete ${r.name ?? `round ${r.number}`} and every discount set in it?`)}>Delete</Button>}
         </div>
