@@ -17,14 +17,24 @@ export default async function Page({ params, searchParams }: { params: Promise<{
 
   // One section per brand, so the sheet follows the floor: Livid first, then
   // the footwear brands (most of the brand's products are shoes), then the rest,
-  // each A–Z. Inside a brand, A–Z by name.
+  // each A–Z. Inside Livid: men, women, unisex, then garment type in rack
+  // order (outerwear → knit → shirts → tees → dresses/skirts → bottoms →
+  // accessories), then name — sorted, with no sub-headings, so no space is lost.
+  // Other brands: A–Z by name.
   const shoe = (c: string | null) => /shoe|sneaker|boot|sandal/i.test(c ?? "");
+  const byName = (a: SheetCard, b: SheetCard) => a.title.localeCompare(b.title, "nb");
+  const GENDER: Record<string, number> = { men: 0, women: 1, unisex: 2 };
+  const TYPES = ["coat", "outerwear", "leather jacket", "jacket", "vest", "suiting", "knitwear", "sweater", "jersey", "sweatshirt", "shirt", "longsleeve", "t-shirt", "singlet", "dress", "skirt", "jeans", "trouser", "scarf", "beanie", "hat", "cap"];
+  const type = (c: string | null) => { const i = TYPES.indexOf((c ?? "").trim().toLowerCase()); return i < 0 ? TYPES.length : i; };
+  const livid = (a: SheetCard, b: SheetCard) =>
+    (GENDER[(a.gender ?? "").toLowerCase()] ?? 3) - (GENDER[(b.gender ?? "").toLowerCase()] ?? 3) ||
+    type(a.category) - type(b.category) || (a.category ?? "").localeCompare(b.category ?? "", "nb") || byName(a, b);
   const byBrand = new Map<string, SheetCard[]>();
   for (const c of d.cards) byBrand.set(c.brand, [...(byBrand.get(c.brand) ?? []), c]);
   const tier = (brand: string, cards: SheetCard[]) =>
     /^livid$/i.test(brand) ? 0 : cards.filter((c) => shoe(c.category)).length * 2 > cards.length ? 1 : 2;
   const groups = [...byBrand]
-    .map(([brand, cards]) => ({ brand, tier: tier(brand, cards), cards: cards.sort((a, b) => a.title.localeCompare(b.title, "nb")) }))
+    .map(([brand, cards]) => ({ brand, tier: tier(brand, cards), cards: cards.sort(tier(brand, cards) === 0 ? livid : byName) }))
     .sort((a, b) => a.tier - b.tier || a.brand.localeCompare(b.brand, "nb"));
   // Small copies through Next's image resizer: full-size originals made a
   // 53-product sheet 38 MB. Threadflow images go through their own proxy.
