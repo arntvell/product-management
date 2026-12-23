@@ -334,7 +334,7 @@ async function syncOneOnline(sale: EosSale, it: ItemRow, pct: number, lp: LivePr
   // Recorded BEFORE the write: if the run dies after Shopify took the price,
   // the next run finds the pending price, sees it live, and knows it is ours.
   await write(ahead);
-  const add = onSaleAfter ? sale.tagsAdd.filter((t) => !lp.tags.includes(t)) : [];
+  const add = onSaleAfter ? saleTagsFor(sale.tagsAdd, it.category).filter((t) => !lp.tags.includes(t)) : [];
   const remove = !onSaleAfter ? it.tagsAdded.filter((t) => lp.tags.includes(t)) : [];
   let res: { priceErrs: string[]; tagErrs: string[] };
   try {
@@ -591,6 +591,25 @@ export async function skusInLiveEos(skus: string[]): Promise<Set<string>> {
 // (pushState FAILED would pull the product into the next price sync at 0%,
 // which removes its tags again). Prices are not touched.
 
+/**
+ * The shop's own sale collections by product type, on top of the sale's tags:
+ * shoes, sneakers, boots and sandals get SALE_FOOTWEAR; accessories, home,
+ * apothecary and care get SALE_AC (the categories already carrying them online).
+ */
+export const FOOTWEAR_TAG = "SALE_FOOTWEAR";
+export const ACCESSORY_TAG = "SALE_AC";
+export function categoryTag(category: string | null): string | null {
+  const c = (category ?? "").trim();
+  if (/shoe|sneaker|boot|sandal/i.test(c)) return FOOTWEAR_TAG;
+  if (/^(sock|sunglass|cap\b|hat\b|beanie|scarf|glove|belt|bag|wallet|jewel|home|apothecary|care\b|clothing care|book)/i.test(c)) return ACCESSORY_TAG;
+  return null;
+}
+/** Every tag a discounted product carries online: the sale's own, plus its category tag. */
+export function saleTagsFor(saleTags: string[], category: string | null): string[] {
+  const extra = saleTags.length ? categoryTag(category) : null;
+  return extra && !saleTags.includes(extra) ? [...saleTags, extra] : saleTags;
+}
+
 type TagItem = Pick<ItemRow, "id" | "excluded" | "fullPrice" | "shopifyProductId" | "appliedPercent" | "tagsAdded"> & {
   discounts: { roundId: string; percentOff: number }[];
 };
@@ -628,6 +647,9 @@ export interface TagRun {
   tags: string[];
   /** Products that should carry the tags / lose them (dry run: what would be touched). */
   toTag: number;
+  /** Of toTag: how many also get SALE_FOOTWEAR / SALE_AC. */
+  footwear: number;
+  accessories: number;
   toUntag: number;
   added: number;
   removed: number;
@@ -644,11 +666,12 @@ export async function pushTags(saleId: string, opts: { mode?: "sync" | "remove";
   const rounds = await prisma.eosRound.findMany({ where: { saleId }, select: { id: true, number: true } });
   const items = await prisma.eosItem.findMany({
     where: { saleId },
-    select: { id: true, excluded: true, fullPrice: true, shopifyProductId: true, appliedPercent: true, tagsAdded: true, discounts: { select: { roundId: true, percentOff: true } } },
+    select: { id: true, category: true, excluded: true, fullPrice: true, shopifyProductId: true, appliedPercent: true, tagsAdded: true, discounts: { select: { roundId: true, percentOff: true } } },
   });
   const plan = planTags(items, rounds, sale.onlineRound, mode);
   const tags = sale.tagsAdd;
-  const out: TagRun = { dryRun: !!opts.dryRun, tags, toTag: plan.add.length, toUntag: plan.remove.length, added: 0, removed: 0, already: 0, errors: [], done: true, upcoming: plan.upcoming };
+  const cat = (t: string) => plan.add.filter((it) => categoryTag(it.category) === t).length;
+  const out: TagRun = { dryRun: !!opts.dryRun, tags, toTag: plan.add.length, footwear: cat(FOOTWEAR_TAG), accessories: cat(ACCESSORY_TAG), toUntag: plan.remove.length, added: 0, removed: 0, already: 0, errors: [], done: true, upcoming: plan.upcoming };
   if (!sale.channels.includes("SHOPIFY")) throw new Error("Online (Shopify) is not a channel of this sale");
   if (mode === "sync" && !tags.length) throw new Error("Set the online tags first (Sale → Online tags while discounted)");
   if (opts.dryRun) return out;
@@ -671,7 +694,7 @@ export async function pushTags(saleId: string, opts: { mode?: "sync" | "remove";
           return;
         }
         // Only what it lacks is added — and only that is ours to take off later.
-        const add = on ? tags.filter((t) => !lp.tags.includes(t)) : [];
+        const add = on ? saleTagsFor(tags, it.category).filter((t) => !lp.tags.includes(t)) : [];
         const remove = on ? [] : it.tagsAdded.filter((t) => lp.tags.includes(t));
         if (!add.length && !remove.length) {
           if (on) out.already++;
@@ -691,7 +714,7 @@ export async function pushTags(saleId: string, opts: { mode?: "sync" | "remove";
   } finally {
     await release(saleId, {
       lastResult:
-        `Tags ${tags.join(", ")}: ${out.added} tagged, ${out.already} already had them, ${out.removed} untagged` +
+        `Tags ${tags.join(", ")} (+ ${FOOTWEAR_TAG}/${ACCESSORY_TAG} by category): ${out.added} tagged, ${out.already} already had them, ${out.removed} untagged` +
         `${out.done ? "" : " (press again to continue)"}${out.errors.length ? `; ${out.errors.length} failed: ${out.errors.slice(0, 3).join(" | ")}` : ""}. Prices unchanged.`,
     });
   }

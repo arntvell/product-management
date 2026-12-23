@@ -268,3 +268,13 @@ test("re-suggest: from full price the first step is 15%; clearance trades a litt
   assert.ok(clear.sold > pure.sold && clear.value >= pure.value * 0.9 - 1e-6);
   assert.ok(clear.path.at(-1)! > 40);
 });
+
+test("category tags: footwear and accessories follow the shop's own collections", async () => {
+  const { categoryTag, saleTagsFor } = await import("./run");
+  for (const c of ["Shoe Men", "Sneaker Unisex", "Boots unisex", "Sandal Women", "Shoes women", "Boot Men"]) assert.equal(categoryTag(c), "SALE_FOOTWEAR", c);
+  for (const c of ["Socks Men", "Sunglasses", "Cap", "Hat", "Beanie", "Scarf", "Gloves Women", "Home", "Apothecary Unisex", "Care", "Clothing Care", "Books"]) assert.equal(categoryTag(c), "SALE_AC", c);
+  for (const c of ["Jacket", "Shirt", "Jeans", "Knitwear", "Coat", "T-Shirt", "Leather Jacket", "Outerwear", "Dress", null]) assert.equal(categoryTag(c), null, String(c));
+  assert.deepEqual(saleTagsFor(["SALE_FW26"], "Shoe Men"), ["SALE_FW26", "SALE_FOOTWEAR"]);
+  assert.deepEqual(saleTagsFor(["SALE_FW26"], "Jeans"), ["SALE_FW26"]);
+  assert.deepEqual(saleTagsFor([], "Shoe Men"), []);
+});

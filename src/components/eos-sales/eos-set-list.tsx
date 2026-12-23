@@ -335,9 +335,10 @@ export function EosSetList({ id }: { id: string }) {
       const plan = await api(`/api/eos-sales/${id}`, "POST", { action: "tags", mode, dryRun: true });
       const tagList = sale.tagsAdd.join(", ");
       const text = mode === "remove"
-        ? `Take ${tagList} off ${plan.toUntag} product(s) online? Only tags this sale added are removed; products whose sale price is live keep theirs.`
+        ? `Take ${tagList} (and the SALE_FOOTWEAR / SALE_AC tags it added) off ${plan.toUntag} product(s) online? Only tags this sale added are removed; products whose sale price is live keep theirs.`
         : `Put ${tagList} on ${plan.toTag} product(s) online (discounted in round ${plan.upcoming ?? "—"} or the live round)` +
           `${plan.toUntag ? ` and take it off ${plan.toUntag} that no longer qualify` : ""}? Prices do not change.` +
+          `\n\nBy category, ${plan.footwear} also get SALE_FOOTWEAR and ${plan.accessories} get SALE_AC.` +
           (sale.tagsAdd.some((t: string) => /sale/i.test(t) && !/presale/i.test(t))
             ? `\n\nNote: a tag containing "sale" makes the hourly colour-options job (same_product) treat these as sale products right away: they drop out of the colour options shown on full-price siblings, while still at full price.`
             : "");
