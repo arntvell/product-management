@@ -5,6 +5,8 @@
 import { prisma } from "@/lib/db";
 import { loomStockAll, type LoomStock } from "@/lib/loom/stock";
 import { sortSizes } from "@/lib/master/size-order";
+import { shopifyGraphQL } from "@/lib/shopify/client";
+import { METAFIELD_NAMESPACE } from "@/lib/constants";
 import { effectivePercent, eosSalePrice } from "./discounts";
 
 /** The round the stores are building for: the asked one, else the next stores round (the live one when none follows). */
@@ -109,6 +111,27 @@ export async function storeSheet(saleId: string, opts: { round?: number | null; 
     const best = new Map(cws.map((c) => [c.id, [...c.media, ...c.seasonImages].map((m) => m.url).find((u) => /^https:\/\//.test(u)) ?? null]));
     for (const c of broken) c.imageRef = best.get(ids.get(c.id) ?? "") ?? c.imageRef;
   }
+  // Still nothing on a public host (only a Threadflow linesheet image, or none):
+  // the product's own photo on Shopify, or its men/women/flat metafield images.
+  const missing = cards.filter((c) => !/^https:\/\//.test(c.imageRef ?? ""));
+  const pid = new Map(d.rows.filter((r) => r.it.shopifyProductId && missing.some((m) => m.id === r.it.id)).map((r) => [r.it.id, r.it.shopifyProductId!]));
+  // Products Origio has no Shopify link for (archived before Origio published
+  // them) are found by a size SKU — for the picture only; pushes never use this.
+  const unlinked = d.rows.filter((r) => !r.it.shopifyProductId && missing.some((m) => m.id === r.it.id));
+  if (unlinked.length) {
+    const vs = await prisma.variant.findMany({ where: { colorwayId: { in: unlinked.map((r) => r.it.colorwayId) } }, select: { colorwayId: true, variantSku: true } });
+    const skuOf = new Map<string, string>();
+    for (const v of vs) if (!skuOf.has(v.colorwayId)) skuOf.set(v.colorwayId, v.variantSku);
+    const found = await productsBySku([...skuOf.values()]).catch(() => new Map<string, string>());
+    for (const r of unlinked) {
+      const g = found.get((skuOf.get(r.it.colorwayId) ?? "").toUpperCase());
+      if (g) pid.set(r.it.id, g);
+    }
+  }
+  if (pid.size) {
+    const photos = await shopifyPhotos([...new Set(pid.values())]).catch(() => new Map<string, ShopifyPhotos>());
+    for (const c of missing) c.imageRef = pickPhoto(photos.get(pid.get(c.id) ?? ""), c.gender) ?? c.imageRef;
+  }
   const round = d.sale.rounds.find((x) => x.number === d.round) ?? null;
   return {
     sale: { id: d.sale.id, name: d.sale.name, rounding: d.sale.rounding },
@@ -169,6 +192,59 @@ export async function warehouseOnly(saleId: string, asked?: number | null) {
   }
   const round = d.sale.rounds.find((x) => x.number === d.round);
   return { sale: d.sale, round: round ? round.name ?? `Round ${round.number}` : null, products: pick.length, discounted: pick.filter((r) => r.pct > 0).length, pool, rows, readAt: d.readAt };
+}
+
+/** Size SKU (upper case) → the Shopify product holding it, archived ones included. */
+async function productsBySku(skus: string[]): Promise<Map<string, string>> {
+  const out = new Map<string, string>();
+  for (let i = 0; i < skus.length; i += 25) {
+    const part = skus.slice(i, i + 25);
+    const r = await shopifyGraphQL<{ productVariants: { nodes: { sku: string | null; product: { id: string } }[] } }>(
+      `query($q: String!) { productVariants(first: 100, query: $q) { nodes { sku product { id } } } }`,
+      { q: part.map((k) => `sku:${JSON.stringify(k)}`).join(" OR ") }
+    );
+    for (const n of r.productVariants.nodes) if (n.sku) out.set(n.sku.toUpperCase(), n.product.id);
+  }
+  return out;
+}
+
+/**
+ * Product id → its photos on Shopify: the featured image, else the unisex
+ * products' gendered metafields (men_images / women_images) and the flat.
+ */
+type ShopifyPhotos = { featured?: string; men?: string; women?: string; flat?: string };
+async function shopifyPhotos(ids: string[]): Promise<Map<string, ShopifyPhotos>> {
+  type Img = { image: { url: string } | null } | null;
+  type Node = { id: string; featuredMedia: { preview: { image: { url: string } | null } | null } | null; men: { references: { nodes: Img[] } | null } | null; women: { references: { nodes: Img[] } | null } | null; flat: { reference: Img } | null } | null;
+  const out = new Map<string, ShopifyPhotos>();
+  for (let i = 0; i < ids.length; i += 50) {
+    const r = await shopifyGraphQL<{ nodes: Node[] }>(
+      `query($ids: [ID!]!) { nodes(ids: $ids) { ... on Product { id
+        featuredMedia { preview { image { url } } }
+        men: metafield(namespace: "${METAFIELD_NAMESPACE}", key: "men_images") { references(first: 1) { nodes { ... on MediaImage { image { url } } } } }
+        women: metafield(namespace: "${METAFIELD_NAMESPACE}", key: "women_images") { references(first: 1) { nodes { ... on MediaImage { image { url } } } } }
+        flat: metafield(namespace: "${METAFIELD_NAMESPACE}", key: "flat") { reference { ... on MediaImage { image { url } } } }
+      } } }`,
+      { ids: ids.slice(i, i + 50) }
+    );
+    for (const n of r.nodes) {
+      if (!n) continue;
+      out.set(n.id, {
+        featured: n.featuredMedia?.preview?.image?.url,
+        men: n.men?.references?.nodes[0]?.image?.url,
+        women: n.women?.references?.nodes[0]?.image?.url,
+        flat: n.flat?.reference?.image?.url,
+      });
+    }
+  }
+  return out;
+}
+
+/** The photo for this card: featured, else the card's own gender's images, else the other's, else the flat. */
+function pickPhoto(p: ShopifyPhotos | undefined, gender: string | null): string | null {
+  if (!p) return null;
+  const women = /^women|femme/i.test(gender ?? "");
+  return p.featured ?? (women ? p.women ?? p.men : p.men ?? p.women) ?? p.flat ?? null;
 }
 
 async function sizeLabels(colorwayIds: string[]): Promise<Map<string, string>> {
