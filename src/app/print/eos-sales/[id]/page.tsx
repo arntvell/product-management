@@ -6,7 +6,7 @@ export const maxDuration = 120;
 
 // The store sheets: a printable view of one round for the shop managers who
 // build the sale on the floor. Save as PDF from the browser's print dialog.
-// Grouped brand → gender → category; each brand starts a new page.
+// One section per brand: Livid, then footwear brands, then the rest.
 export default async function Page({ params, searchParams }: { params: Promise<{ id: string }>; searchParams: Promise<Record<string, string | undefined>> }) {
   const { id } = await params;
   const q = await searchParams;
@@ -15,17 +15,17 @@ export default async function Page({ params, searchParams }: { params: Promise<{
   const d = await storeSheet(id, { round: Number(q.round) || null, store, changedOnly });
   if (!d) return <div className="p-8">Sale not found</div>;
 
-  // Brand, then gender (Men, Women, the rest), then category: one rack at a time.
-  const g = (x: string | null) => ({ Men: 0, Women: 1, Unisex: 2 } as Record<string, number>)[x ?? ""] ?? 3;
-  const sorted = [...d.cards].sort((a, b) =>
-    a.brand.localeCompare(b.brand) || g(a.gender) - g(b.gender) || (a.category ?? "~").localeCompare(b.category ?? "~") || a.title.localeCompare(b.title));
-  const groups = new Map<string, Map<string, SheetCard[]>>();
-  for (const c of sorted) {
-    const sub = [c.gender, c.category].filter(Boolean).join(" · ") || "Other";
-    const b = groups.get(c.brand) ?? new Map<string, SheetCard[]>();
-    b.set(sub, [...(b.get(sub) ?? []), c]);
-    groups.set(c.brand, b);
-  }
+  // One section per brand, so the sheet follows the floor: Livid first, then
+  // the footwear brands (most of the brand's products are shoes), then the rest,
+  // each A–Z. Inside a brand, A–Z by name.
+  const shoe = (c: string | null) => /shoe|sneaker|boot|sandal/i.test(c ?? "");
+  const byBrand = new Map<string, SheetCard[]>();
+  for (const c of d.cards) byBrand.set(c.brand, [...(byBrand.get(c.brand) ?? []), c]);
+  const tier = (brand: string, cards: SheetCard[]) =>
+    /^livid$/i.test(brand) ? 0 : cards.filter((c) => shoe(c.category)).length * 2 > cards.length ? 1 : 2;
+  const groups = [...byBrand]
+    .map(([brand, cards]) => ({ brand, tier: tier(brand, cards), cards: cards.sort((a, b) => a.title.localeCompare(b.title, "nb")) }))
+    .sort((a, b) => a.tier - b.tier || a.brand.localeCompare(b.brand, "nb"));
   // Small copies through Next's image resizer: full-size originals made a
   // 53-product sheet 38 MB. Threadflow images go through their own proxy.
   const thumb = (u: string) => u.startsWith("/api/external/") ? `/api/catalog/tf-image?ref=${encodeURIComponent(u)}` : (/^https:\/\/(cdn\.shopify\.com|[^/]+\.public\.blob\.vercel-storage\.com)\//.test(u) ? `/_next/image?url=${encodeURIComponent(u.replace(/_\d+x(\.\w+)(\?|$)/, "$1$2"))}&w=384&q=75` : u);
@@ -39,7 +39,6 @@ export default async function Page({ params, searchParams }: { params: Promise<{
         @page { size: A4; margin: 10mm; }
         @media print {
           .no-print { display: none !important; }
-          .brand + .brand { break-before: page; }
           body { -webkit-print-color-adjust: exact; print-color-adjust: exact; background: white; }
         }
         .card { break-inside: avoid; }
@@ -62,13 +61,10 @@ export default async function Page({ params, searchParams }: { params: Promise<{
 
       {!d.cards.length && <p>No discounted products with stock {store ? `in ${store}` : "in the stores"} in this round.</p>}
 
-      {[...groups].map(([brand, subs]) => (
-        <section key={brand} className="brand mb-8">
-          <h2 className="subhead mb-3 font-display text-section uppercase">{brand}</h2>
-          {[...subs].map(([sub, cards]) => (
-            <div key={sub} className="mb-5">
-              <h3 className="subhead mb-2 border-b border-line pb-1 text-body uppercase tracking-wide">{sub} <span className="text-muted-foreground">({cards.length})</span></h3>
-              <div className="grid grid-cols-5 gap-2.5">
+      {groups.map(({ brand, cards }) => (
+        <section key={brand} className="brand mb-6">
+          <h2 className="subhead mb-2 border-b border-ink pb-1 font-display text-section uppercase">{brand} <span className="text-body text-muted-foreground">({cards.length})</span></h2>
+              <div className="grid grid-cols-6 gap-2">
                 {cards.map((c) => (
                   <div key={c.id} className="card flex flex-col border border-line p-2 text-[11px] leading-tight">
                     <div className="relative mb-2 aspect-[3/4] w-full overflow-hidden bg-hover">
@@ -85,19 +81,16 @@ export default async function Page({ params, searchParams }: { params: Promise<{
                     </div>
                     <div className="font-medium">{c.title}</div>
                     <div className="text-[9px] text-muted-foreground">{c.sku}</div>
-                    <div className="mt-1.5 flex items-baseline gap-2">
-                      <span className="text-body">{kr(c.salePrice)}</span>
-                      <span className="text-muted-foreground line-through">{kr(c.fullPrice)}</span>
+                    <div className="mt-1.5 flex flex-wrap items-baseline gap-x-1.5">
+                      <span className="whitespace-nowrap text-body">{kr(c.salePrice)}</span>
+                      <span className="whitespace-nowrap text-muted-foreground line-through">{kr(c.fullPrice)}</span>
                     </div>
-                    <div className="mt-1 text-[10px] text-muted-foreground">{c.sizes.map((s) => `${s.size}: ${s.qty}`).join(" · ")}</div>
                     <div className="mt-auto flex items-center justify-end gap-1 pt-1.5 text-[9px] text-muted-foreground">
                       <span className="inline-block h-3 w-3 border border-line" /> done
                     </div>
                   </div>
                 ))}
               </div>
-            </div>
-          ))}
         </section>
       ))}
     </div>
