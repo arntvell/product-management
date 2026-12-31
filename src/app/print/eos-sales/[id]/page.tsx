@@ -35,13 +35,51 @@ export default async function Page({ params, searchParams }: { params: Promise<{
     /^livid$/i.test(brand) ? 0 : cards.filter((c) => shoe(c.category)).length * 2 > cards.length ? 1 : 2;
   const groups = [...byBrand]
     .map(([brand, cards]) => ({ brand, tier: tier(brand, cards), cards: cards.sort(tier(brand, cards) === 0 ? livid : byName) }))
-    .sort((a, b) => a.tier - b.tier || a.brand.localeCompare(b.brand, "nb"));
+    .sort((a, b) => a.tier - b.tier || a.brand.localeCompare(b.brand, "nb"))
+    .map((g) => ({ key: `brand:${g.brand}`, brand: g.brand, cards: g.cards, note: null as string | null }));
+  // From round 2: what changed goes first, so the floor can start there. "New on
+  // sale" (not discounted last round) and "New prices" (discount changed), in
+  // the same order as the brand sections below. The whole round follows, so the
+  // changed products appear twice; with "only price changes" the round is left out.
+  const ordered = groups.flatMap((g) => g.cards);
+  const later = !!d.round && d.round.number > 1;
+  const changeSections = later
+    ? [
+        { key: "new", brand: "New on sale", cards: ordered.filter((c) => !(c.previous > 0)), note: "Not on sale last round." },
+        { key: "changed", brand: "New prices", cards: ordered.filter((c) => c.previous > 0 && c.percent !== c.previous), note: "Discount changed since last round — swap the price tag." },
+      ].filter((x) => x.cards.length)
+    : [];
   // Small copies through Next's image resizer: full-size originals made a
   // 53-product sheet 38 MB. Threadflow images go through their own proxy.
   const thumb = (u: string) => u.startsWith("/api/external/") ? `/api/catalog/tf-image?ref=${encodeURIComponent(u)}` : (/^https:\/\/(cdn\.shopify\.com|[^/]+\.public\.blob\.vercel-storage\.com)\//.test(u) ? `/_next/image?url=${encodeURIComponent(u.replace(/_\d+x(\.\w+)(\?|$)/, "$1$2"))}&w=384&q=75` : u);
   const kr = (n: number) => `${Math.round(n).toLocaleString("nb-NO")} kr`;
   const start = d.round?.storesStartsAt ? new Date(d.round.storesStartsAt).toLocaleString("nb-NO", { timeZone: "Europe/Oslo", dateStyle: "long", timeStyle: "short" }) : null;
   const pieces = d.cards.reduce((n, c) => n + c.qty, 0);
+  const card = (c: SheetCard) => (
+    <div key={c.id} className="card flex flex-col border border-line p-2 text-[11px] leading-tight">
+      <div className="relative mb-2 aspect-[3/4] w-full overflow-hidden bg-hover">
+        {c.imageRef && (
+          // eslint-disable-next-line @next/next/no-img-element
+          <img src={thumb(c.imageRef)} alt="" loading="eager" className="h-full w-full object-cover" />
+        )}
+        <div className="absolute left-0 top-0 bg-ink px-2 py-1 text-body text-paper">−{c.percent}%</div>
+        {later && c.percent !== c.previous && (
+          <div className="absolute bottom-0 left-0 right-0 bg-paper/90 px-1.5 py-0.5 text-[10px] uppercase">
+            {c.previous > 0 ? `New price — was −${c.previous}%` : "New in the sale"}
+          </div>
+        )}
+      </div>
+      <div className="font-medium">{c.title}</div>
+      <div className="text-[9px] text-muted-foreground">{c.brand} · {c.sku}</div>
+      <div className="mt-1.5 flex flex-wrap items-baseline gap-x-1.5">
+        <span className="whitespace-nowrap text-body">{kr(c.salePrice)}</span>
+        <span className="whitespace-nowrap text-muted-foreground line-through">{kr(c.fullPrice)}</span>
+      </div>
+      <div className="mt-auto flex items-center justify-end gap-1 pt-1.5 text-[9px] text-muted-foreground">
+        <span className="inline-block h-3 w-3 border border-line" /> done
+      </div>
+    </div>
+  );
 
   return (
     <div className="mx-auto max-w-[1100px] p-8 text-ink print:max-w-none print:p-0">
@@ -63,6 +101,7 @@ export default async function Page({ params, searchParams }: { params: Promise<{
           {start && ` · in the stores from ${start}`}
           {` · ${d.cards.length} products, ${pieces} pieces`}
           {changedOnly && " · only products whose price changes this round"}
+          {later && !changedOnly && ` · ${changeSections.reduce((n, x) => n + x.cards.length, 0)} changed, shown first`}
         </div>
         <div className="mt-1 text-meta text-muted-foreground">
           Sale price = the till&apos;s full price less the discount, rounded to {d.sale.rounding} kr. Stock from Loom {d.readAt.toLocaleString("nb-NO", { timeZone: "Europe/Oslo" })}. The till decides at checkout.
@@ -71,36 +110,11 @@ export default async function Page({ params, searchParams }: { params: Promise<{
 
       {!d.cards.length && <p>No discounted products with stock {store ? `in ${store}` : "in the stores"} in this round.</p>}
 
-      {groups.map(({ brand, cards }) => (
-        <section key={brand} className="brand mb-6">
+      {[...changeSections, ...(changedOnly ? [] : groups)].map(({ key, brand, cards, note }) => (
+        <section key={key} className="brand mb-6">
           <h2 className="subhead mb-2 border-b border-ink pb-1 font-display text-section uppercase">{brand} <span className="text-body text-muted-foreground">({cards.length})</span></h2>
-              <div className="grid grid-cols-6 gap-2">
-                {cards.map((c) => (
-                  <div key={c.id} className="card flex flex-col border border-line p-2 text-[11px] leading-tight">
-                    <div className="relative mb-2 aspect-[3/4] w-full overflow-hidden bg-hover">
-                      {c.imageRef && (
-                        // eslint-disable-next-line @next/next/no-img-element
-                        <img src={thumb(c.imageRef)} alt="" loading="eager" className="h-full w-full object-cover" />
-                      )}
-                      <div className="absolute left-0 top-0 bg-ink px-2 py-1 text-body text-paper">−{c.percent}%</div>
-                      {d.round && d.round.number > 1 && c.percent !== c.previous && (
-                        <div className="absolute bottom-0 left-0 right-0 bg-paper/90 px-1.5 py-0.5 text-[10px] uppercase">
-                          {c.previous > 0 ? `New price — was −${c.previous}%` : "New in the sale"}
-                        </div>
-                      )}
-                    </div>
-                    <div className="font-medium">{c.title}</div>
-                    <div className="text-[9px] text-muted-foreground">{c.sku}</div>
-                    <div className="mt-1.5 flex flex-wrap items-baseline gap-x-1.5">
-                      <span className="whitespace-nowrap text-body">{kr(c.salePrice)}</span>
-                      <span className="whitespace-nowrap text-muted-foreground line-through">{kr(c.fullPrice)}</span>
-                    </div>
-                    <div className="mt-auto flex items-center justify-end gap-1 pt-1.5 text-[9px] text-muted-foreground">
-                      <span className="inline-block h-3 w-3 border border-line" /> done
-                    </div>
-                  </div>
-                ))}
-              </div>
+          {note && <p className="mb-2 text-meta text-muted-foreground">{note}</p>}
+          <div className="grid grid-cols-6 gap-2">{cards.map(card)}</div>
         </section>
       ))}
     </div>

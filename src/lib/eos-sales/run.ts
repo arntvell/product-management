@@ -124,6 +124,20 @@ export function pendingItems<T extends { id: string; appliedPercent: number | nu
 /** Thrown when the stores cannot be written: the sync request stays open and is retried. */
 class StoresBlocked extends Error {}
 
+/**
+ * The store sale price for one size: the set-list's price (its full price less
+ * the discount), so the tills match what the list shows — even where the till's
+ * own full price differs. Never above a price this sale already sent (a sale
+ * price only goes down within one sale; earlier sales' prices don't count), and
+ * null when it would not be below the till's own full price (nothing to mark down).
+ */
+export function storeSalePrice(o: { listFull: number | null; tillFull: number; pct: number; rounding: number; lastSent: number | null }): number | null {
+  if (!(o.pct > 0) || !(o.tillFull > 0)) return null;
+  let p = eosSalePrice(o.listFull ?? o.tillFull, o.pct, o.rounding);
+  if (o.lastSent != null && o.lastSent > 0 && p > o.lastSent) p = o.lastSent;
+  return p > 0 && p < o.tillFull ? p : null;
+}
+
 async function syncSitoo(sale: EosSale, items: ItemRow[], target: Map<string, number>): Promise<Prisma.EosSaleUpdateInput> {
   if (!sale.channels.includes("SITOO")) return {};
   const blocked = sitooAllowed();
@@ -141,10 +155,9 @@ async function syncSitoo(sale: EosSale, items: ItemRow[], target: Map<string, nu
       const st = standard.get(v.sku.toUpperCase());
       if (!st) continue;
       if (inFlash.has(v.sku.toUpperCase()) && v.sitooSalePrice == null) continue;
-      // In the stores the base is the till's own Standard price.
       if (pct > 0 && st.price > 0) {
-        const p = eosSalePrice(st.price, pct, sale.rounding);
-        if (p > 0 && p < st.price) {
+        const p = storeSalePrice({ listFull: it.fullPrice == null ? null : Number(it.fullPrice), tillFull: st.price, pct, rounding: sale.rounding, lastSent: v.sitooSalePrice == null ? null : Number(v.sitooSalePrice) });
+        if (p != null) {
           send.push({ sku: st.sku, moneyprice: p.toFixed(2), variantId: v.id, sale: p });
           continue;
         }

@@ -278,3 +278,19 @@ test("category tags: footwear and accessories follow the shop's own collections"
   assert.deepEqual(saleTagsFor(["SALE_FW26"], "Jeans"), ["SALE_FW26"]);
   assert.deepEqual(saleTagsFor([], "Shoe Men"), []);
 });
+
+test("store sale price follows the set-list, never above what this sale sent", async () => {
+  const { storeSalePrice } = await import("./run");
+  // Till agrees with the list.
+  assert.equal(storeSalePrice({ listFull: 4500, tillFull: 4500, pct: 20, rounding: 10, lastSent: null }), 3600);
+  // Till's full price higher than the list's: the list wins (lower).
+  assert.equal(storeSalePrice({ listFull: 4500, tillFull: 4900, pct: 20, rounding: 10, lastSent: 3920 }), 3600);
+  // Till lower than the list: the list's price would go above what this sale sent → hold.
+  assert.equal(storeSalePrice({ listFull: 4400, tillFull: 4000, pct: 20, rounding: 10, lastSent: 3200 }), 3200);
+  // Not below the till's own full price: nothing to mark down.
+  assert.equal(storeSalePrice({ listFull: 5000, tillFull: 3000, pct: 10, rounding: 10, lastSent: null }), null);
+  // No list price: the till's own.
+  assert.equal(storeSalePrice({ listFull: null, tillFull: 1000, pct: 30, rounding: 10, lastSent: null }), 700);
+  // Till price 0 (broken row): left alone.
+  assert.equal(storeSalePrice({ listFull: 2700, tillFull: 0, pct: 30, rounding: 10, lastSent: null }), null);
+});
